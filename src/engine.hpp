@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "board.hpp"
 #include "fast_board.hpp"
