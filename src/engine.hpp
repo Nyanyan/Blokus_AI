@@ -25,10 +25,11 @@ struct SearchConfig {
     uint64_t time_limit_ms = 3000;
     int max_playouts = 0;           // 0 = unlimited (use time_limit_ms)
     int num_threads = 0;            // 0 = auto (hardware_concurrency)
-    double c_puct = 1.60;
-    double fpu_reduction = 0.12;
-    float prior_temp = 2.4f;
+    double c_puct = 1.05;
+    double fpu_reduction = 0.08;
+    float prior_temp = 2.0f;
     bool use_smart_playout = true;
+    int playout_horizon = 0;       // 0 or >=200 = full playout; e.g. 16 = truncated + Voronoi eval
     bool verbose = true;
     uint64_t seed = 0;              // 0 = random seed
     std::atomic<double>* progress_ratio = nullptr;
@@ -50,7 +51,7 @@ struct SearchStats {
 static constexpr double REWARD_SCALE = 1048576.0;
 static constexpr double INV_REWARD_SCALE = 1.0 / REWARD_SCALE;
 
-struct SharedNode {
+struct alignas(64) SharedNode {
     uint16_t move_id;
     uint8_t player_to_move;
     uint8_t dead_mask;
@@ -61,7 +62,8 @@ struct SharedNode {
     float prior;
     std::atomic<uint32_t> visits;
     std::atomic<uint32_t> vloss;
-    std::atomic<int64_t> value_sum[N_PLAYERS];
+    std::atomic<int64_t> value_sum_parent;
+    std::atomic<int64_t> value_sum_self;
 
     SharedNode() = default;
 
@@ -76,7 +78,8 @@ struct SharedNode {
         prior = pr;
         visits.store(0, std::memory_order_relaxed);
         vloss.store(0, std::memory_order_relaxed);
-        for (int k = 0; k < N_PLAYERS; ++k) value_sum[k].store(0, std::memory_order_relaxed);
+        value_sum_parent.store(0, std::memory_order_relaxed);
+        value_sum_self.store(0, std::memory_order_relaxed);
     }
 };
 
@@ -307,7 +310,7 @@ struct SharedTree {
             uint32_t eff_nv = nv + nvl;
             double sqrt_parent = std::sqrt(static_cast<double>(eff_nv) + 1.0);
             double parent_q = (nv > 0)
-                ? (static_cast<double>(node.value_sum[p].load(std::memory_order_relaxed)) * INV_REWARD_SCALE / static_cast<double>(nv))
+                ? (static_cast<double>(node.value_sum_self.load(std::memory_order_relaxed)) * INV_REWARD_SCALE / static_cast<double>(nv))
                 : 0.25;
             double fpu = std::max(0.0, parent_q - cfg.fpu_reduction);
 
@@ -320,9 +323,9 @@ struct SharedTree {
                 const SharedNode& ch = arena[ci];
                 uint32_t cv = ch.visits.load(std::memory_order_relaxed);
                 uint32_t cvl = ch.vloss.load(std::memory_order_relaxed);
-                uint32_t eff_cv = cv + cvl;
+                uint32_t eff_cv = cv + (cvl << 1);
                 double q = (eff_cv > 0)
-                    ? (static_cast<double>(ch.value_sum[p].load(std::memory_order_relaxed)) * INV_REWARD_SCALE / static_cast<double>(eff_cv))
+                    ? (static_cast<double>(ch.value_sum_parent.load(std::memory_order_relaxed)) * INV_REWARD_SCALE / static_cast<double>(eff_cv))
                     : fpu;
                 double u = cfg.c_puct * static_cast<double>(ch.prior) * sqrt_parent / (1.0 + static_cast<double>(eff_cv));
                 double sc = q + u;
@@ -340,7 +343,7 @@ struct SharedTree {
 
         // 2. Expansion
         if (arena[cur].expand_state.load(std::memory_order_acquire) == 0 &&
-            arena[cur].visits.load(std::memory_order_relaxed) >= 4) {
+            arena[cur].visits.load(std::memory_order_relaxed) >= 3) {
             if (try_expand_node(cur, fb, cfg)) {
                 if (!arena[cur].is_terminal && arena[cur].num_children > 0) {
                     uint32_t best_child = arena[cur].first_child;
@@ -352,32 +355,45 @@ struct SharedTree {
             }
         }
 
-        // 3. Simulation
+        // 3. Simulation (truncated smart playout + bitboard Voronoi territory evaluation)
         double rewards[N_PLAYERS];
+        bool reached_terminal = true;
         if (arena[cur].expand_state.load(std::memory_order_acquire) == 2 && arena[cur].is_terminal) {
             fb.compute_rewards(rewards);
         } else {
             if (cfg.use_smart_playout) {
-                fb.smart_playout(arena[cur].player_to_move, rng);
+                int h = (cfg.playout_horizon > 0) ? cfg.playout_horizon : 200;
+                reached_terminal = fb.smart_playout(arena[cur].player_to_move, rng, h);
             } else {
                 fb.random_playout(arena[cur].player_to_move, rng);
             }
-            fb.compute_rewards(rewards);
+            if (reached_terminal) {
+                fb.compute_rewards(rewards);
+            } else {
+                double est_scores[N_PLAYERS];
+                fb.evaluate_heuristic_scores(est_scores);
+                blokus_fast::FastBoard::compute_rewards_from_scores(est_scores, rewards);
+                for (int p = 0; p < N_PLAYERS; ++p) out_final_scores[p] = est_scores[p];
+            }
         }
 
         int64_t scaled[N_PLAYERS];
         for (int p = 0; p < N_PLAYERS; ++p) {
             scaled[p] = static_cast<int64_t>(rewards[p] * REWARD_SCALE);
-            out_final_scores[p] = -static_cast<double>(fb.remaining_size[p]);
+            if (reached_terminal) out_final_scores[p] = -static_cast<double>(fb.remaining_size[p]);
         }
 
-        // 4. Backpropagation (remove virtual loss + add real visit/value)
+        // 4. Backpropagation (remove virtual loss + only 1-2 atomic value updates instead of 4!)
         for (int i = 0; i < path_len; ++i) {
             SharedNode& nd = arena[path[i]];
-            if (i > 0) nd.vloss.fetch_sub(1, std::memory_order_relaxed);
+            if (i > 0) {
+                nd.vloss.fetch_sub(1, std::memory_order_relaxed);
+                uint8_t parent_p = arena[path[i - 1]].player_to_move;
+                nd.value_sum_parent.fetch_add(scaled[parent_p], std::memory_order_relaxed);
+            }
             nd.visits.fetch_add(1, std::memory_order_relaxed);
-            for (int p = 0; p < N_PLAYERS; ++p) {
-                nd.value_sum[p].fetch_add(scaled[p], std::memory_order_relaxed);
+            if (i == 0 || nd.expand_state.load(std::memory_order_relaxed) == 2) {
+                nd.value_sum_self.fetch_add(scaled[nd.player_to_move], std::memory_order_relaxed);
             }
         }
         return (path_len >= 2) ? static_cast<int>(path[1] - 1) : -1;
@@ -432,7 +448,7 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
             }
         }
     }
-    if (solo_endgame && blokus_fast::popcount32(root_fb.usable_pieces[player_id]) <= 8) {
+    if (solo_endgame && blokus_fast::popcount32(root_fb.usable_pieces[player_id]) <= 10) {
         SoloSolver solver;
         solver.player_id = player_id;
         solver.best_rem = root_fb.remaining_size[player_id];
@@ -491,7 +507,7 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
     if (n_threads < 1) n_threads = 1;
 
     // Shared tree capacity sized cleanly to time/threads (~400k nodes = ~24MB)
-    uint32_t pool_cap = (cfg.time_limit_ms >= 2000) ? 500000u : 250000u;
+    uint32_t pool_cap = (cfg.time_limit_ms >= 2000) ? 750000u : 450000u;
     if (pool_cap < static_cast<uint32_t>(n_root + 10000)) pool_cap = static_cast<uint32_t>(n_root + 10000);
     SharedTree tree(pool_cap);
 
@@ -584,10 +600,10 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
 
     int best_idx = 0;
     uint32_t best_visits = tree.arena[1].visits.load(std::memory_order_relaxed);
-    double best_val = static_cast<double>(tree.arena[1].value_sum[player_id].load(std::memory_order_relaxed)) * INV_REWARD_SCALE;
+    double best_val = static_cast<double>(tree.arena[1].value_sum_parent.load(std::memory_order_relaxed)) * INV_REWARD_SCALE;
     for (int i = 1; i < n_root; ++i) {
         uint32_t vi = tree.arena[1 + i].visits.load(std::memory_order_relaxed);
-        double vali = static_cast<double>(tree.arena[1 + i].value_sum[player_id].load(std::memory_order_relaxed)) * INV_REWARD_SCALE;
+        double vali = static_cast<double>(tree.arena[1 + i].value_sum_parent.load(std::memory_order_relaxed)) * INV_REWARD_SCALE;
         if (vi > best_visits) {
             best_idx = i;
             best_visits = vi;

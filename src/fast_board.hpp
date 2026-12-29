@@ -412,28 +412,28 @@ struct FastBoard {
         const int mc = move_count[player_id];
 
         // 1. Piece size & shape curve (deploy bulky 5-cell pieces early, preserve 1-2 cell pieces for endgame)
-        float s = static_cast<float>(pl.size) * 4.4f;
+        float s = static_cast<float>(pl.size) * 4.2f;
         if (pl.size == 5) {
-            s += 1.8f;
-            if (pl.h >= 3) s += 0.50f;
+            s += 1.6f;
+            if (pl.h >= 3) s += 0.45f;
         } else if (pl.size == 4) {
-            s += 0.65f;
+            s += 0.60f;
         } else if (pl.size == 1 && mc < 10) {
-            s -= 3.0f;
+            s -= 2.8f;
         } else if (pl.size == 2 && mc < 7) {
-            s -= 1.5f;
+            s -= 1.4f;
         }
 
         // 2. Center control (stronger in opening moves)
-        float center_w = (mc < 7) ? (0.55f - 0.06f * mc) : 0.06f;
+        float center_w = (mc < 7) ? (0.52f - 0.055f * mc) : 0.06f;
         s += pl.center_score * center_w;
 
-        // 3. Own corner delta + openness of new corners (2-step mobility)
+        // 3. Own corner delta + openness of new corners
         int new_inner_cnr = 0;
         int new_edge_cnr = 0;
         int lost_cnr = 0;
         int open_dirs = 0;
-        constexpr uint32_t ROW_MASK = (1u << BOARD_SIZE) - 1u;
+        constexpr uint32_t BOARD_ROW_MASK = (1u << BOARD_SIZE) - 1u;
         for (int i = 0; i < pl.eh; ++i) {
             int r = pl.er0 + i;
             uint32_t new_forb = p_forb[r] | pl.fil_edg[i];
@@ -444,18 +444,18 @@ struct FastBoard {
                 new_inner_cnr += popcount32(inner);
                 new_edge_cnr += popcount32(added ^ inner);
 
-                uint32_t free_r = (~occupied[r]) & ROW_MASK;
-                open_dirs += popcount32(((added << 1) & ROW_MASK) & free_r);
+                uint32_t free_r = (~occupied[r]) & BOARD_ROW_MASK;
+                open_dirs += popcount32(((added << 1) & BOARD_ROW_MASK) & free_r);
                 open_dirs += popcount32((added >> 1) & free_r);
-                if (r > 0) open_dirs += popcount32(added & ((~occupied[r - 1]) & ROW_MASK));
-                if (r + 1 < BOARD_SIZE) open_dirs += popcount32(added & ((~occupied[r + 1]) & ROW_MASK));
+                if (r > 0) open_dirs += popcount32(added & ((~occupied[r - 1]) & BOARD_ROW_MASK));
+                if (r + 1 < BOARD_SIZE) open_dirs += popcount32(added & ((~occupied[r + 1]) & BOARD_ROW_MASK));
             }
             lost_cnr += popcount32(removed);
         }
         s += static_cast<float>(new_inner_cnr) * 1.15f
            + static_cast<float>(new_edge_cnr) * 0.60f
-           + static_cast<float>(open_dirs) * 0.35f
-           - static_cast<float>(lost_cnr) * 0.85f;
+           + static_cast<float>(open_dirs) * 0.30f
+           - static_cast<float>(lost_cnr) * 0.80f;
 
         // 4. Threat-weighted blocking of opponents' active corners
         int min_opp_rem = 100;
@@ -471,13 +471,121 @@ struct FastBoard {
                 blk += popcount32(pl.fil[i] & corners[k][r]);
             }
             if (blk > 0) {
-                float w = (remaining_size[k] <= min_opp_rem + 5) ? 1.80f : 1.15f;
+                float w = (remaining_size[k] <= min_opp_rem + 5) ? 1.75f : 1.15f;
                 opp_block_score += static_cast<float>(blk) * w;
             }
         }
         s += opp_block_score;
 
         return s;
+    }
+
+    // Fast 2-step bitboard Voronoi territory + corner mobility evaluator.
+    // Outputs estimated final score (-remaining_size at game end) for each player in [-89, 0].
+    inline void evaluate_heuristic_scores(double out_scores[N_PLAYERS]) const {
+        constexpr uint32_t BOARD_ROW_MASK = (1u << BOARD_SIZE) - 1u;
+        uint32_t reach[N_PLAYERS][BOARD_SIZE];
+        int inner_cnr[N_PLAYERS] = {0, 0, 0, 0};
+        int edge_cnr[N_PLAYERS] = {0, 0, 0, 0};
+
+        for (int p = 0; p < N_PLAYERS; ++p) {
+            if (usable_pieces[p] == 0) {
+                for (int r = 0; r < BOARD_SIZE; ++r) reach[p][r] = 0u;
+                continue;
+            }
+            uint32_t tmp[BOARD_SIZE];
+            int c_tot = 0;
+            for (int r = 0; r < BOARD_SIZE; ++r) {
+                uint32_t c = corners[p][r];
+                tmp[r] = c;
+                if (c) {
+                    uint32_t ic = (r >= 1 && r <= BOARD_SIZE - 2) ? (c & INNER_COL_MASK) : 0u;
+                    int ni = popcount32(ic);
+                    int ne = popcount32(c ^ ic);
+                    inner_cnr[p] += ni;
+                    edge_cnr[p] += ne;
+                    c_tot += ni + ne;
+                }
+            }
+            if (c_tot == 0) {
+                for (int r = 0; r < BOARD_SIZE; ++r) reach[p][r] = 0u;
+                continue;
+            }
+            const uint32_t* pf = forbidden[p];
+            // Step 1 dilation
+            uint32_t r1[BOARD_SIZE];
+            for (int r = 0; r < BOARD_SIZE; ++r) {
+                uint32_t m = tmp[r];
+                uint32_t d = m | ((m << 1) & BOARD_ROW_MASK) | (m >> 1);
+                if (r > 0) d |= tmp[r - 1];
+                if (r + 1 < BOARD_SIZE) d |= tmp[r + 1];
+                r1[r] = d & (~pf[r]) & BOARD_ROW_MASK;
+            }
+            // Step 2 dilation
+            for (int r = 0; r < BOARD_SIZE; ++r) {
+                uint32_t m = r1[r];
+                uint32_t d = m | ((m << 1) & BOARD_ROW_MASK) | (m >> 1);
+                if (r > 0) d |= r1[r - 1];
+                if (r + 1 < BOARD_SIZE) d |= r1[r + 1];
+                reach[p][r] = d & (~pf[r]) & BOARD_ROW_MASK;
+            }
+        }
+
+        // Compute exclusive vs contested reachable territory
+        for (int p = 0; p < N_PLAYERS; ++p) {
+            int rem = static_cast<int>(remaining_size[p]);
+            if (rem == 0 || (inner_cnr[p] + edge_cnr[p]) == 0) {
+                out_scores[p] = -static_cast<double>(rem);
+                continue;
+            }
+            const int o1 = (p + 1) & 3;
+            const int o2 = (p + 2) & 3;
+            const int o3 = (p + 3) & 3;
+            int excl = 0;
+            int shared = 0;
+            for (int r = 0; r < BOARD_SIZE; ++r) {
+                uint32_t rp = reach[p][r];
+                if (!rp) continue;
+                uint32_t ro = reach[o1][r] | reach[o2][r] | reach[o3][r];
+                excl += popcount32(rp & ~ro);
+                shared += popcount32(rp & ro);
+            }
+            // Estimate how many of the remaining squares player p can still place
+            double cap = 0.58 * static_cast<double>(excl)
+                       + 0.25 * static_cast<double>(shared)
+                       + 1.35 * static_cast<double>(inner_cnr[p])
+                       + 0.70 * static_cast<double>(edge_cnr[p]);
+            // Small-piece flexibility bonus (easier to fit remaining squares)
+            uint32_t um = usable_pieces[p];
+            if (um & (1u << 0)) cap += 0.6; // monomino
+            if (um & (1u << 1)) cap += 0.4; // domino
+            if (cap > static_cast<double>(rem)) cap = static_cast<double>(rem);
+            out_scores[p] = -static_cast<double>(rem) + cap;
+        }
+    }
+
+    static inline void compute_rewards_from_scores(const double scores[N_PLAYERS], double out_rewards[N_PLAYERS]) {
+        // Smooth win-share + margin reward so continuous heuristic scores work seamlessly
+        double max_sc = scores[0];
+        for (int p = 1; p < N_PLAYERS; ++p) if (scores[p] > max_sc) max_sc = scores[p];
+
+        double exp_s[N_PLAYERS];
+        double sum_exp = 0.0;
+        for (int p = 0; p < N_PLAYERS; ++p) {
+            exp_s[p] = std::exp((scores[p] - max_sc) * 0.35);
+            sum_exp += exp_s[p];
+        }
+        double inv_sum = 1.0 / sum_exp;
+
+        for (int p = 0; p < N_PLAYERS; ++p) {
+            double best_other = -1e9;
+            for (int q = 0; q < N_PLAYERS; ++q) {
+                if (q != p && scores[q] > best_other) best_other = scores[q];
+            }
+            double margin = scores[p] - best_other;
+            double margin_term = 1.0 / (1.0 + std::exp(-margin * 0.14));
+            out_rewards[p] = 0.60 * (exp_s[p] * inv_sum) + 0.40 * margin_term;
+        }
     }
 
     void random_playout(int start_player, FastRng& rng) {
@@ -497,12 +605,22 @@ struct FastBoard {
         }
     }
 
-    void smart_playout(int start_player, FastRng& rng) {
+    // Full-board all-corners smart playout v3.2:
+    // - Checks EVERY corner (zero blind spots)
+    // - Rotates 2 pieces per corner when >3 pieces of max size exist (2x+ speedup, full fallback if none legal)
+    // - Distinguishes leading opponent(s) corners vs trailing opponents for smart blocking
+    // - Accounts for both new corners and destroyed own corners
+    bool smart_playout(int start_player, FastRng& rng, int max_plies = 200) {
         const auto& tbl = get_table();
         int cur = start_player;
         uint8_t dead_mask = 0;
+        int plies = 0;
+
+        static constexpr int size_beg[5] = { 0, 12, 17, 19, 20 };
+        static constexpr int size_len[5] = { 12, 5, 2, 1, 1 };
 
         while (dead_mask != 0x0F) {
+            if (plies >= max_plies) return false;
             if (!(dead_mask & (1u << cur))) {
                 uint32_t umask = usable_pieces[cur];
                 if (umask == 0) {
@@ -514,8 +632,11 @@ struct FastBoard {
                 int c_cells[128];
                 int n_corners = 0;
                 const uint32_t* p_corners = corners[cur];
+                const uint32_t* p_forb = forbidden[cur];
+                uint32_t block_mask[BOARD_SIZE];
                 for (int r = 0; r < BOARD_SIZE; ++r) {
                     uint32_t cm = p_corners[r];
+                    block_mask[r] = p_forb[r] | cm;
                     while (cm) {
                         int c = ctz32(cm);
                         cm &= cm - 1;
@@ -530,40 +651,46 @@ struct FastBoard {
 
                 bool solo_alive = ((dead_mask | (1u << cur)) == 0x0F);
 
-                uint32_t opp_corners[BOARD_SIZE];
+                uint32_t lead_opp_corners[BOARD_SIZE];
+                uint32_t other_opp_corners[BOARD_SIZE];
                 if (!solo_alive) {
-                    const int o1 = (cur + 1) & 3;
-                    const int o2 = (cur + 2) & 3;
-                    const int o3 = (cur + 3) & 3;
+                    int min_opp_rem = 100;
+                    for (int k = 0; k < N_PLAYERS; ++k) {
+                        if (k != cur && !(dead_mask & (1u << k)) && remaining_size[k] < min_opp_rem) {
+                            min_opp_rem = remaining_size[k];
+                        }
+                    }
+                    int lead_thresh = min_opp_rem + 4;
                     for (int r = 0; r < BOARD_SIZE; ++r) {
-                        opp_corners[r] = corners[o1][r] | corners[o2][r] | corners[o3][r];
+                        uint32_t lm = 0u, om = 0u;
+                        for (int k = 0; k < N_PLAYERS; ++k) {
+                            if (k == cur || (dead_mask & (1u << k))) continue;
+                            if (remaining_size[k] <= lead_thresh) lm |= corners[k][r];
+                            else om |= corners[k][r];
+                        }
+                        lead_opp_corners[r] = lm;
+                        other_opp_corners[r] = om & ~lm;
                     }
                 }
 
-                const uint32_t* p_forb = forbidden[cur];
                 int mc = move_count[cur];
-                float center_w = (mc < 6) ? 0.42f : 0.04f;
-                float noise_scale = solo_alive ? (0.3f / 256.0f) : (2.6f / 256.0f);
-
-                int c_start = (n_corners > 1) ? static_cast<int>(rng.next_u32(static_cast<uint32_t>(n_corners))) : 0;
+                float center_w = (mc < 6) ? 0.48f : 0.04f;
+                float noise_scale = solo_alive ? (0.20f / 256.0f) : (1.35f / 256.0f);
 
                 uint16_t best_pl = PLACEMENT_PASS;
                 float best_sc = -1e9f;
                 int found_size = 0;
-                int cand_count = 0;
-                const int max_cand = solo_alive ? 56 : 32;
+                bool allow_second_size = !solo_alive && ((rng.next_u64() & 15u) == 0);
 
-                static constexpr int size_beg[5] = { 0, 12, 17, 19, 20 };
-                static constexpr int size_len[5] = { 12, 5, 2, 1, 1 };
-
-                // Outer loop: piece size 5 down to 1; within each size, iterate corners outer so we sample across the whole board!
                 for (int sg = 0; sg < 5; ++sg) {
                     int beg_oi = size_beg[sg];
                     int len_oi = size_len[sg];
                     int psz = 5 - sg;
-                    if (found_size > 0 && psz < found_size) break;
+                    if (found_size > 0) {
+                        if (!allow_second_size && psz < found_size) break;
+                        if (allow_second_size && psz < found_size - 1) break;
+                    }
 
-                    // Collect usable pieces in this size group
                     int avail_p[12];
                     int n_avail = 0;
                     for (int pi = 0; pi < len_oi; ++pi) {
@@ -572,66 +699,87 @@ struct FastBoard {
                     }
                     if (n_avail == 0) continue;
 
-                    int p_off = (n_avail > 1) ? static_cast<int>(rng.next_u32(static_cast<uint32_t>(n_avail))) : 0;
-                    int per_corner_cap = solo_alive ? 16 : 6;
+                    // Fast rotating sampling: check 2 pieces per corner across ALL corners when many pieces/corners exist;
+                    // automatically fall back to remaining pieces if pass 0 finds no legal placement of this size.
+                    int try_limit = (!solo_alive && n_avail > 3 && n_corners >= 6) ? 2 : n_avail;
+                    int p_off = (n_avail > 1) ? static_cast<int>(rng.next_u64() % static_cast<uint64_t>(n_avail)) : 0;
 
-                    for (int ci = 0; ci < n_corners; ++ci) {
-                        int cell = c_cells[(c_start + ci) % n_corners];
-                        int corner_found = 0;
-                        for (int pi = 0; pi < n_avail; ++pi) {
-                            int pid = avail_p[(p_off + pi) % n_avail];
-                            uint32_t beg = tbl.cell_piece_offset[cell][pid];
-                            uint32_t end = tbl.cell_piece_offset[cell][pid + 1];
-                            for (uint32_t idx = beg; idx < end; ++idx) {
-                                uint16_t pl_id = tbl.cell_piece_list[idx];
-                                const Placement& pl = tbl.placements[pl_id];
-                                bool ok = true;
-                                int opp_blk = 0;
-                                for (int i = 0; i < pl.h; ++i) {
-                                    int rr = pl.r0 + i;
-                                    uint32_t f = pl.fil[i];
-                                    if ((f & p_forb[rr]) != 0) {
-                                        ok = false;
-                                        break;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        int p_start = (pass == 0) ? 0 : try_limit;
+                        int p_end = (pass == 0) ? try_limit : n_avail;
+                        if (p_start >= p_end) break;
+
+                        int cur_off = p_off;
+                        for (int ci = 0; ci < n_corners; ++ci) {
+                            int cell = c_cells[ci];
+                            const uint32_t* offsets = tbl.cell_piece_offset[cell];
+                            int idx_p = (cur_off + p_start) % n_avail;
+                            for (int pi = p_start; pi < p_end; ++pi) {
+                                int pid = avail_p[idx_p];
+                                if (++idx_p >= n_avail) idx_p = 0;
+                                uint32_t beg = offsets[pid];
+                                uint32_t end = offsets[pid + 1];
+                                for (uint32_t idx = beg; idx < end; ++idx) {
+                                    uint16_t pl_id = tbl.cell_piece_list[idx];
+                                    const Placement& pl = tbl.placements[pl_id];
+                                    bool ok = true;
+                                    int lead_blk = 0;
+                                    int other_blk = 0;
+                                    for (int i = 0; i < pl.h; ++i) {
+                                        int rr = pl.r0 + i;
+                                        uint32_t f = pl.fil[i];
+                                        if ((f & p_forb[rr]) != 0) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        if (!solo_alive) {
+                                            lead_blk += popcount32(f & lead_opp_corners[rr]);
+                                            other_blk += popcount32(f & other_opp_corners[rr]);
+                                        }
                                     }
-                                    if (!solo_alive) opp_blk += popcount32(f & opp_corners[rr]);
-                                }
-                                if (!ok) continue;
+                                    if (!ok) continue;
 
-                                if (found_size == 0) found_size = psz;
-                                int new_cnr = 0;
-                                for (int i = 0; i < pl.eh; ++i) {
-                                    int rr = pl.er0 + i;
-                                    new_cnr += popcount32(pl.cnr[i] & ~p_forb[rr]);
+                                    if (found_size == 0) found_size = psz;
+                                    int new_cnr = 0;
+                                    int lost_cnr = 0;
+                                    for (int i = 0; i < pl.eh; ++i) {
+                                        int rr = pl.er0 + i;
+                                        new_cnr += popcount32(pl.cnr[i] & ~block_mask[rr]);
+                                        lost_cnr += popcount32(p_corners[rr] & pl.fil_edg[i]);
+                                    }
+                                    float noise = static_cast<float>(rng.next_u64() & 255u) * noise_scale;
+                                    float sc = static_cast<float>(psz) * 3.6f
+                                             + pl.center_score * center_w
+                                             + static_cast<float>(lead_blk) * 1.95f
+                                             + static_cast<float>(other_blk) * 1.25f
+                                             + static_cast<float>(new_cnr) * 0.85f
+                                             - static_cast<float>(lost_cnr) * 0.75f
+                                             + noise;
+                                    if (sc > best_sc) {
+                                        best_sc = sc;
+                                        best_pl = pl_id;
+                                    }
                                 }
-                                float noise = static_cast<float>(rng.next_u64() & 255u) * noise_scale;
-                                float sc = static_cast<float>(psz) * 3.4f
-                                         + pl.center_score * center_w
-                                         + static_cast<float>(opp_blk) * 1.6f
-                                         + static_cast<float>(new_cnr) * 0.72f
-                                         + noise;
-                                if (sc > best_sc) {
-                                    best_sc = sc;
-                                    best_pl = pl_id;
-                                }
-                                ++cand_count;
-                                if (cand_count >= max_cand) goto done_move;
-                                if (++corner_found >= per_corner_cap) break;
                             }
-                            if (corner_found >= per_corner_cap) break;
+                            if (n_avail > 1) {
+                                cur_off += 2;
+                                while (cur_off >= n_avail) cur_off -= n_avail;
+                            }
                         }
+                        if (found_size >= psz) break;
                     }
                 }
-                done_move:
 
                 if (best_pl == PLACEMENT_PASS) {
                     dead_mask |= (1u << cur);
                 } else {
                     apply_placement(cur, best_pl);
+                    plies++;
                 }
             }
             cur = (cur + 1) & 3;
         }
+        return true;
     }
 
     inline void compute_rewards(double out_rewards[N_PLAYERS]) const {
