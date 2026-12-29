@@ -4,12 +4,30 @@
 #include <atomic>
 #include <mutex>
 
-// プレイヤーの色を定義
-const Color PlayerColors[N_PLAYERS] = {
-    Color(220, 50, 50),   // プレイヤー0: 赤
-    Color(250, 220, 50),  // プレイヤー1: 黄
-    Color(80, 200, 80),   // プレイヤー2: 緑
-    Color(50, 100, 220)   // プレイヤー3: 青
+// プレイヤーの色プリセットを定義
+struct ColorPreset {
+    Color color;
+    const char32_t* name;
+};
+
+constexpr ColorPreset ColorPalette[] = {
+    { Color(220, 50, 50),   U"赤" },
+    { Color(235, 195, 30),  U"黄" },
+    { Color(60, 185, 75),   U"緑" },
+    { Color(50, 100, 220),  U"青" },
+    { Color(235, 125, 30),  U"橙" },
+    { Color(150, 70, 210),  U"紫" },
+    { Color(40, 185, 215),  U"水" },
+    { Color(230, 100, 165), U"桃" }
+};
+constexpr int N_COLOR_PALETTE = static_cast<int>(sizeof(ColorPalette) / sizeof(ColorPalette[0]));
+
+// 各プレイヤーの現在の表示色
+Color PlayerColors[N_PLAYERS] = {
+    ColorPalette[0].color, // プレイヤー0: 赤
+    ColorPalette[1].color, // プレイヤー1: 黄
+    ColorPalette[2].color, // プレイヤー2: 緑
+    ColorPalette[3].color  // プレイヤー3: 青
 };
 
 // ミノの範囲情報を格納する構造体
@@ -286,9 +304,13 @@ void Main() {
     const double gridX = 400 - (BOARD_SIZE * cellSize) / 2;
     const double gridY = 450 - (BOARD_SIZE * cellSize) / 2;
 
-    // AI思考中フラグ
+    // AI思考中フラグ・進捗・設定
     std::atomic<bool> ai_thinking(false);
     std::atomic<bool> ai_move_ready(false);
+    std::atomic<double> ai_progress(0.0);
+    std::atomic<bool> ai_cancel(false);
+    double max_think_sec = 3.0; // デフォルト最大思考時間: 3.0秒 (3000ミリ秒)
+    int player_color_idx[N_PLAYERS] = { 0, 1, 2, 3 };
     std::mutex ai_mutex;
     Move ai_move = {-1, -1, 0.0, 0};
     std::thread ai_thread;
@@ -317,12 +339,24 @@ void Main() {
             // 盤面のコピーを作成して別スレッドで実行
             Board board_copy = board;
             int player_copy = current_player;
-            
-            ai_thread = std::thread([&, board_copy, player_copy]() mutable {
-                Move move = get_best_move(board_copy, player_copy);
-                std::lock_guard<std::mutex> lock(ai_mutex);
-                ai_move = move;
-                ai_move_ready.store(true);
+            uint64_t limit_ms = static_cast<uint64_t>(Math::Round(max_think_sec * 1000.0));
+            if (limit_ms < 100) limit_ms = 100;
+            ai_progress.store(0.0, std::memory_order_relaxed);
+            ai_cancel.store(false, std::memory_order_relaxed);
+
+            ai_thread = std::thread([&, board_copy, player_copy, limit_ms]() mutable {
+                blokus_engine::SearchConfig cfg;
+                cfg.time_limit_ms = limit_ms;
+                cfg.num_threads = 0;
+                cfg.verbose = true;
+                cfg.progress_ratio = &ai_progress;
+                cfg.cancel_flag = &ai_cancel;
+                Move move = blokus_engine::search_best_move(board_copy, player_copy, cfg);
+                if (!ai_cancel.load(std::memory_order_relaxed)) {
+                    std::lock_guard<std::mutex> lock(ai_mutex);
+                    ai_move = move;
+                    ai_move_ready.store(true);
+                }
                 ai_thinking.store(false);
             });
         }
@@ -345,16 +379,41 @@ void Main() {
 
         // 手番表示
         String turnText = U"プレイヤー {} の手番"_fmt(current_player);
+        double current_progress = Math::Clamp(ai_progress.load(std::memory_order_relaxed), 0.0, 1.0);
+        int progress_pct = static_cast<int>(Math::Round(current_progress * 100.0));
         if (game_over) {
             turnText = U"ゲーム終了";
         } else if (is_ai[current_player]) {
             if (ai_thinking.load()) {
-                turnText += U" (AI思考中...)";
+                turnText += U" (AI思考中... {}%)"_fmt(progress_pct);
             } else {
                 turnText += U" (AI)";
             }
         }
-        font(turnText).draw(50, 50, PlayerColors[current_player]);
+        font(turnText).draw(50, 45, PlayerColors[current_player]);
+
+        // AI計算進捗バー表示
+        if (!game_over && is_ai[current_player] && ai_thinking.load()) {
+            const RectF barBg(50, 86, 320, 14);
+            barBg.draw(Color(220, 220, 220));
+            RectF(50, 86, 320.0 * current_progress, 14).draw(PlayerColors[current_player]);
+            barBg.drawFrame(1, 0, Color(120, 120, 120));
+            smallFont(U"{}%"_fmt(progress_pct)).draw(380, 79, Color(50, 50, 50));
+        }
+
+        // 最大思考時間設定UI（右上）
+        {
+            double slider_val = max_think_sec;
+            if (SimpleGUI::Slider(U"最大思考時間: {:.1f}秒"_fmt(max_think_sec), slider_val, 0.2, 30.0, Vec2(750, 45), 195, 200)) {
+                max_think_sec = Math::Round(slider_val * 10.0) / 10.0;
+            }
+            constexpr double presets[] = { 1.0, 3.0, 5.0, 10.0, 20.0 };
+            for (int pi = 0; pi < 5; ++pi) {
+                if (SimpleGUI::Button(U"{}秒"_fmt(static_cast<int>(presets[pi])), Vec2(1160 + pi * 66, 45), 60)) {
+                    max_think_sec = presets[pi];
+                }
+            }
+        }
         
         // パスボタン（プレイヤー表示の右側）
         if (!game_over && !is_ai[current_player] && !ai_thinking.load()) {
@@ -444,6 +503,16 @@ void Main() {
             
             // AIチェックボックス
             SimpleGUI::CheckBox(is_ai[player_id], U"AI", Vec2(infoX + 150, infoY), 80);
+
+            // プレイヤー色変更（カラーボックスまたはボタンクリックで切替）
+            RectF colorSwatch(infoX + 245, infoY + 4, 28, 28);
+            colorSwatch.draw(PlayerColors[player_id]);
+            colorSwatch.drawFrame(1.5, 0, colorSwatch.mouseOver() ? Color(0, 0, 0) : Color(90, 90, 90));
+            String colorBtnLabel = U"色: {}"_fmt(ColorPalette[player_color_idx[player_id]].name);
+            if (colorSwatch.leftClicked() || SimpleGUI::Button(colorBtnLabel, Vec2(infoX + 280, infoY), 95)) {
+                player_color_idx[player_id] = (player_color_idx[player_id] + 1) % N_COLOR_PALETTE;
+                PlayerColors[player_id] = ColorPalette[player_color_idx[player_id]].color;
+            }
             
             // スコア
             int score = board.calculate_score(player_id);
@@ -617,7 +686,13 @@ void Main() {
             // 入力ボタン
             if (SimpleGUI::Button(U"盤面を復元", Vec2(60, 690), 150)) {
                 if (TextToBoard(textAreaState.text, board, current_player)) {
-                    // 復元成功
+                    // 復元成功（思考中なら中断して待機）
+                    ai_cancel.store(true, std::memory_order_relaxed);
+                    if (ai_thread.joinable()) {
+                        ai_thread.join();
+                    }
+                    ai_cancel.store(false, std::memory_order_relaxed);
+                    ai_progress.store(0.0, std::memory_order_relaxed);
                     consecutive_passes = 0;
                     game_over = false;
                     ai_thinking.store(false);
@@ -654,8 +729,9 @@ void Main() {
         }
     }
     
-    // メインループ終了時、AIスレッドが動いていたらjoin
+    // メインループ終了時、AIスレッドが動いていたら中断してjoin
     if (ai_thread.joinable()) {
+        ai_cancel.store(true, std::memory_order_relaxed);
         ai_thinking.store(false);
         ai_thread.join();
     }

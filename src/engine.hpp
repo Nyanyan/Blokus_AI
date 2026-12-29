@@ -31,6 +31,8 @@ struct SearchConfig {
     bool use_smart_playout = true;
     bool verbose = true;
     uint64_t seed = 0;              // 0 = random seed
+    std::atomic<double>* progress_ratio = nullptr;
+    std::atomic<bool>* cancel_flag = nullptr;
 };
 
 struct SearchStats {
@@ -228,11 +230,13 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
     const auto& tbl = blokus_fast::get_table();
     blokus_fast::FastBoard root_fb = blokus_fast::FastBoard::from_board(board);
     uint64_t start_time = tim();
+    if (cfg.progress_ratio) cfg.progress_ratio->store(0.0, std::memory_order_relaxed);
 
     // Generate root legal moves once
     uint16_t root_buf[2048];
     int n_root = root_fb.generate_legal_placements(player_id, root_buf, 2048);
     if (n_root == 0) {
+        if (cfg.progress_ratio) cfg.progress_ratio->store(1.0, std::memory_order_relaxed);
         if (out_stats) {
             *out_stats = SearchStats{};
             out_stats->elapsed_ms = tim() - start_time;
@@ -241,6 +245,7 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
     }
     if (n_root == 1) {
         const auto& pl = tbl.placements[root_buf[0]];
+        if (cfg.progress_ratio) cfg.progress_ratio->store(1.0, std::memory_order_relaxed);
         if (out_stats) {
             *out_stats = SearchStats{};
             out_stats->root_legal_moves = 1;
@@ -316,8 +321,25 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
         int playouts = 0;
         while (true) {
             if (per_thread_limit > 0 && playouts >= per_thread_limit) break;
-            if ((playouts & 15) == 0 && cfg.time_limit_ms > 0) {
-                if (tim() - start_time >= cfg.time_limit_ms) break;
+            if ((playouts & 15) == 0) {
+                if (cfg.cancel_flag && cfg.cancel_flag->load(std::memory_order_relaxed)) break;
+                if (cfg.time_limit_ms > 0) {
+                    uint64_t el = tim() - start_time;
+                    if (tid == 0 && cfg.progress_ratio) {
+                        double p = static_cast<double>(el) / static_cast<double>(cfg.time_limit_ms);
+                        if (per_thread_limit > 0) {
+                            double pp = static_cast<double>(playouts) / static_cast<double>(per_thread_limit);
+                            if (pp > p) p = pp;
+                        }
+                        if (p > 1.0) p = 1.0;
+                        cfg.progress_ratio->store(p, std::memory_order_relaxed);
+                    }
+                    if (el >= cfg.time_limit_ms) break;
+                } else if (tid == 0 && cfg.progress_ratio && per_thread_limit > 0) {
+                    double pp = static_cast<double>(playouts) / static_cast<double>(per_thread_limit);
+                    if (pp > 1.0) pp = 1.0;
+                    cfg.progress_ratio->store(pp, std::memory_order_relaxed);
+                }
             }
             tree.run_iteration(root_fb, cfg);
             playouts++;
@@ -391,6 +413,7 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
                   << " elapsed=" << elapsed << " ms (" << static_cast<int>(pps) << " playouts/s, " << n_threads << "T)\n";
     }
 
+    if (cfg.progress_ratio) cfg.progress_ratio->store(1.0, std::memory_order_relaxed);
     return {best_pl.pos, best_pl.mino_index, best_q, static_cast<int>(agg_visits[best_idx])};
 }
 
