@@ -352,7 +352,7 @@ struct Board {
 
     Move get_random_move(int player_id) {
         // staticで乱数生成器を再利用（大幅な高速化）
-        static std::mt19937 gen(std::random_device{}());
+        thread_local std::mt19937 gen(std::random_device{}());
         
         Player& player = players[player_id];
         std::vector<Move> legal_moves = generate_legal_moves(player_id, player.is_first_move);
