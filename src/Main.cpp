@@ -311,8 +311,10 @@ void Main() {
     std::atomic<bool> ai_cancel(false);
     double max_think_sec = 3.0; // デフォルト最大思考時間: 3.0秒 (3000ミリ秒)
     int player_color_idx[N_PLAYERS] = { 0, 1, 2, 3 };
+    int open_color_picker_player = -1;
     std::mutex ai_mutex;
     Move ai_move = {-1, -1, 0.0, 0};
+    int ai_move_player = -1;
     std::thread ai_thread;
     
     // 盤面入出力用のUI状態
@@ -325,24 +327,51 @@ void Main() {
             game_over = true;
         }
 
+        // AIの手が準備できたら先に適用（次ターン開始判定より前に必ず実行）
+        if (ai_move_ready.load()) {
+            Move ready_move;
+            int ready_player = -1;
+            {
+                std::lock_guard<std::mutex> lock(ai_mutex);
+                ready_move = ai_move;
+                ready_player = ai_move_player;
+                ai_move_ready.store(false);
+            }
+            if (ai_thread.joinable()) {
+                ai_thread.join();
+            }
+            if (!game_over && ready_player == current_player) {
+                if (ready_move.mino_index == MINO_IDX_PASS) {
+                    board.history[current_player].push_back(ready_move);
+                    consecutive_passes++;
+                } else {
+                    board.put_mino(current_player, ready_move);
+                    consecutive_passes = 0;
+                }
+                current_player = (current_player + 1) % N_PLAYERS;
+                if (consecutive_passes >= N_PLAYERS) {
+                    game_over = true;
+                }
+            }
+        }
+
         // AIの手番処理
-        if (!game_over && is_ai[current_player] && !ai_thinking.load()) {
-            // AIの思考を別スレッドで開始
-            ai_thinking.store(true);
-            ai_move_ready.store(false);
-            
+        if (!game_over && is_ai[current_player] && !ai_thinking.load() && !ai_move_ready.load()) {
             // 前のスレッドが残っていたらjoin
             if (ai_thread.joinable()) {
                 ai_thread.join();
             }
-            
+
+            // AIの思考を別スレッドで開始
+            ai_thinking.store(true);
+            ai_progress.store(0.0, std::memory_order_relaxed);
+            ai_cancel.store(false, std::memory_order_relaxed);
+
             // 盤面のコピーを作成して別スレッドで実行
             Board board_copy = board;
             int player_copy = current_player;
             uint64_t limit_ms = static_cast<uint64_t>(Math::Round(max_think_sec * 1000.0));
             if (limit_ms < 100) limit_ms = 100;
-            ai_progress.store(0.0, std::memory_order_relaxed);
-            ai_cancel.store(false, std::memory_order_relaxed);
 
             ai_thread = std::thread([&, board_copy, player_copy, limit_ms]() mutable {
                 blokus_engine::SearchConfig cfg;
@@ -352,27 +381,16 @@ void Main() {
                 cfg.progress_ratio = &ai_progress;
                 cfg.cancel_flag = &ai_cancel;
                 Move move = blokus_engine::search_best_move(board_copy, player_copy, cfg);
-                if (!ai_cancel.load(std::memory_order_relaxed)) {
+                {
                     std::lock_guard<std::mutex> lock(ai_mutex);
-                    ai_move = move;
-                    ai_move_ready.store(true);
+                    if (!ai_cancel.load(std::memory_order_relaxed)) {
+                        ai_move = move;
+                        ai_move_player = player_copy;
+                        ai_move_ready.store(true);
+                    }
                 }
                 ai_thinking.store(false);
             });
-        }
-
-        // AIの手が準備できたら適用
-        if (ai_move_ready.load()) {
-            std::lock_guard<std::mutex> lock(ai_mutex);
-            if (ai_move.mino_index == MINO_IDX_PASS) {
-                board.history[current_player].push_back(ai_move);
-                consecutive_passes++;
-            } else {
-                board.put_mino(current_player, ai_move);
-                consecutive_passes = 0;
-            }
-            current_player = (current_player + 1) % N_PLAYERS;
-            ai_move_ready.store(false);
         }
 
         // ======== 描画 ========
@@ -504,14 +522,13 @@ void Main() {
             // AIチェックボックス
             SimpleGUI::CheckBox(is_ai[player_id], U"AI", Vec2(infoX + 150, infoY), 80);
 
-            // プレイヤー色変更（カラーボックスまたはボタンクリックで切替）
+            // プレイヤー色変更（クリックで色選択リストを開閉）
             RectF colorSwatch(infoX + 245, infoY + 4, 28, 28);
             colorSwatch.draw(PlayerColors[player_id]);
             colorSwatch.drawFrame(1.5, 0, colorSwatch.mouseOver() ? Color(0, 0, 0) : Color(90, 90, 90));
-            String colorBtnLabel = U"色: {}"_fmt(ColorPalette[player_color_idx[player_id]].name);
-            if (colorSwatch.leftClicked() || SimpleGUI::Button(colorBtnLabel, Vec2(infoX + 280, infoY), 95)) {
-                player_color_idx[player_id] = (player_color_idx[player_id] + 1) % N_COLOR_PALETTE;
-                PlayerColors[player_id] = ColorPalette[player_color_idx[player_id]].color;
+            String colorBtnLabel = U"色: {} {}"_fmt(ColorPalette[player_color_idx[player_id]].name, (open_color_picker_player == player_id) ? U"▲" : U"▼");
+            if (colorSwatch.leftClicked() || SimpleGUI::Button(colorBtnLabel, Vec2(infoX + 280, infoY), 115)) {
+                open_color_picker_player = (open_color_picker_player == player_id) ? -1 : player_id;
             }
             
             // スコア
@@ -630,7 +647,7 @@ void Main() {
             }
             
             // マウス左クリックで配置
-            if (!is_ai[current_player] && selected_mino_index >= 0 && MouseL.down()) {
+            if (!is_ai[current_player] && selected_mino_index >= 0 && MouseL.down() && open_color_picker_player < 0) {
                 Vec2 mousePos = Cursor::Pos();
                 const Mino& mino = board.players[current_player].minos[selected_mino_index];
                 
@@ -708,6 +725,61 @@ void Main() {
             // 閉じるボタン
             if (SimpleGUI::Button(U"閉じる", Vec2(220, 690), 100)) {
                 show_io_panel = false;
+            }
+        }
+
+        // プレイヤー色選択リスト（ポップアップ）
+        if (open_color_picker_player >= 0 && open_color_picker_player < N_PLAYERS) {
+            double popupW = 220.0;
+            double itemH = 34.0;
+            double popupH = 12.0 + 4 * itemH; // 2列 x 4行
+            double popupX = infoX + 245;
+            double popupY = 100.0 + open_color_picker_player * 140.0 + 38.0;
+            if (popupY + popupH > 880.0) {
+                popupY = 100.0 + open_color_picker_player * 140.0 - popupH - 4.0;
+            }
+
+            RectF popupRect(popupX, popupY, popupW, popupH);
+            popupRect.movedBy(3, 3).draw(ColorF(0, 0, 0, 0.18));
+            popupRect.draw(Color(255, 255, 255));
+            popupRect.drawFrame(1.5, 0, Color(110, 110, 110));
+
+            bool clicked_item = false;
+            for (int ci = 0; ci < N_COLOR_PALETTE; ++ci) {
+                int col = ci % 2;
+                int row = ci / 2;
+                RectF itemRect(popupX + 8 + col * 104, popupY + 6 + row * itemH, 98, itemH - 4);
+                bool is_cur = (player_color_idx[open_color_picker_player] == ci);
+                bool is_hov = itemRect.mouseOver();
+
+                if (is_cur) {
+                    itemRect.draw(Color(232, 242, 255));
+                    itemRect.drawFrame(1.5, 0, Color(50, 120, 220));
+                } else if (is_hov) {
+                    itemRect.draw(Color(240, 240, 240));
+                    itemRect.drawFrame(1.0, 0, Color(180, 180, 180));
+                }
+
+                RectF sw(itemRect.x + 6, itemRect.y + 5, 20, 20);
+                sw.draw(ColorPalette[ci].color);
+                sw.drawFrame(1.0, 0, Color(60, 60, 60));
+                smallFont(ColorPalette[ci].name).draw(itemRect.x + 34, itemRect.y + 2, Color(30, 30, 30));
+
+                if (itemRect.leftClicked()) {
+                    player_color_idx[open_color_picker_player] = ci;
+                    PlayerColors[open_color_picker_player] = ColorPalette[ci].color;
+                    open_color_picker_player = -1;
+                    clicked_item = true;
+                    break;
+                }
+            }
+
+            // ポップアップ外クリックで閉じる
+            if (!clicked_item && open_color_picker_player >= 0 && MouseL.down() && !popupRect.mouseOver()) {
+                RectF triggerArea(infoX + 245, 100.0 + open_color_picker_player * 140.0, 155, 38);
+                if (!triggerArea.mouseOver()) {
+                    open_color_picker_player = -1;
+                }
             }
         }
 
