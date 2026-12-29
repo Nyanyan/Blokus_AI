@@ -286,20 +286,29 @@ void Main() {
     // フォント
     Font font(24, Typeface::Bold);
     Font smallFont(18);
+    Font tinyFont(13);
 
     // ゲーム状態
+    struct EvalPoint {
+        int ply;
+        double scores[N_PLAYERS];
+    };
     struct UndoState {
         Board board;
         int current_player;
         int consecutive_passes;
         bool game_over;
+        int ply_count;
+        size_t eval_history_size;
     };
     Board board;
     int current_player = 0;
     bool is_ai[N_PLAYERS] = { false, true, true, true }; // プレイヤー0は人間、他はAI
     bool game_over = false;
     int consecutive_passes = 0;
+    int ply_count = 0;
     std::vector<UndoState> undo_stack;
+    std::vector<EvalPoint> eval_history;
 
     // UI状態
     int selected_mino_index = -1;
@@ -351,7 +360,7 @@ void Main() {
                 ai_thread.join();
             }
             if (!game_over && ready_player == current_player) {
-                undo_stack.push_back({ board, current_player, consecutive_passes, game_over });
+                undo_stack.push_back({ board, current_player, consecutive_passes, game_over, ply_count, eval_history.size() });
                 if (ready_move.mino_index == MINO_IDX_PASS) {
                     board.history[current_player].push_back(ready_move);
                     consecutive_passes++;
@@ -359,9 +368,19 @@ void Main() {
                     board.put_mino(current_player, ready_move);
                     consecutive_passes = 0;
                 }
+                ply_count++;
                 current_player = (current_player + 1) % N_PLAYERS;
                 if (consecutive_passes >= N_PLAYERS) {
                     game_over = true;
+                    EvalPoint ep;
+                    ep.ply = ply_count;
+                    for (int p = 0; p < N_PLAYERS; ++p) ep.scores[p] = static_cast<double>(board.calculate_score(p));
+                    eval_history.push_back(ep);
+                } else if (ai_live_scores_valid.load(std::memory_order_relaxed)) {
+                    EvalPoint ep;
+                    ep.ply = ply_count;
+                    for (int p = 0; p < N_PLAYERS; ++p) ep.scores[p] = ai_live_scores[p].load(std::memory_order_relaxed);
+                    eval_history.push_back(ep);
                 }
             }
         }
@@ -407,6 +426,8 @@ void Main() {
         }
 
         // ======== 描画 ========
+        bool clicked_ui_this_frame = false;
+        const RectF boardRect(gridX, gridY, BOARD_SIZE * cellSize, BOARD_SIZE * cellSize);
 
         // 手番表示
         String turnText = U"プレイヤー {} の手番"_fmt(current_player);
@@ -449,10 +470,12 @@ void Main() {
         // パスボタン（プレイヤー表示の右側）
         if (!game_over && !is_ai[current_player] && !ai_thinking.load()) {
             if (SimpleGUI::Button(U"パス", Vec2(400, 45), 100)) {
-                undo_stack.push_back({ board, current_player, consecutive_passes, game_over });
+                clicked_ui_this_frame = true;
+                undo_stack.push_back({ board, current_player, consecutive_passes, game_over, ply_count, eval_history.size() });
                 Move pass_move = {-1, MINO_IDX_PASS, 0.0, 0};
                 board.history[current_player].push_back(pass_move);
                 consecutive_passes++;
+                ply_count++;
                 current_player = (current_player + 1) % N_PLAYERS;
                 selected_mino_index = -1;
                 selected_unique_mino_idx = -1;
@@ -494,10 +517,21 @@ void Main() {
                     undo_stack.pop_back();
                 }
             }
+            clicked_ui_this_frame = true;
             board = restored.board;
             current_player = restored.current_player;
             consecutive_passes = restored.consecutive_passes;
             game_over = restored.game_over;
+            ply_count = restored.ply_count;
+            if (eval_history.size() > restored.eval_history_size) {
+                eval_history.resize(restored.eval_history_size);
+            }
+            if (!eval_history.empty()) {
+                for (int p = 0; p < N_PLAYERS; ++p) {
+                    ai_live_scores[p].store(eval_history.back().scores[p], std::memory_order_relaxed);
+                }
+                ai_live_scores_valid.store(true, std::memory_order_relaxed);
+            }
             selected_mino_index = -1;
             selected_unique_mino_idx = -1;
             open_color_picker_player = -1;
@@ -530,8 +564,9 @@ void Main() {
             }
         }
 
-        // マウスホバー時のミノプレビュー（人間プレイヤーの手番のみ）
-        if (!game_over && !is_ai[current_player] && selected_mino_index >= 0 && !ai_thinking.load()) {
+        // マウスホバー時のミノプレビュー（人間プレイヤーの手番・盤面内のみ）
+        if (!game_over && !is_ai[current_player] && selected_mino_index >= 0 && !ai_thinking.load() &&
+            !show_io_panel && open_color_picker_player < 0 && boardRect.contains(Cursor::Pos())) {
             Vec2 mousePos = Cursor::Pos();
             const Mino& mino = board.players[current_player].minos[selected_mino_index];
             
@@ -637,10 +672,11 @@ void Main() {
                 DrawMinoSmall(mino_idx, Vec2(x, y), 7, PlayerColors[player_id]);
                 
                 // クリックで選択（現在のプレイヤーのみ）
-                if (is_current_player && minoArea.leftClicked()) {
+                if (is_current_player && !show_io_panel && open_color_picker_player < 0 && minoArea.leftClicked()) {
                     selected_mino_index = mino_idx;
                     selected_unique_mino_idx = static_cast<int>(idx);
                     rotation = 0;
+                    clicked_ui_this_frame = true;
                 }
             }
             
@@ -684,10 +720,11 @@ void Main() {
                     
                     DrawMinoSmall(mino_idx, Vec2(x + 20, y + 20), 35, PlayerColors[current_player]);
                     
-                    if (!is_ai[current_player] && minoBox.leftClicked()) {
+                    if (!is_ai[current_player] && !show_io_panel && open_color_picker_player < 0 && minoBox.leftClicked()) {
                         selected_mino_index = mino_idx;
                         selected_unique_mino_idx = static_cast<int>(unique_idx);
                         rotation = 0;
+                        clicked_ui_this_frame = true;
                     }
                     
                     displayed_count++;
@@ -707,8 +744,10 @@ void Main() {
                 }
             }
             
-            // マウス左クリックで配置
-            if (!is_ai[current_player] && selected_mino_index >= 0 && MouseL.down() && open_color_picker_player < 0) {
+            // マウス左クリックで配置（盤面内クリックかつUI未クリック時のみ）
+            if (!is_ai[current_player] && selected_mino_index >= 0 && MouseL.down() &&
+                !clicked_ui_this_frame && !show_io_panel && open_color_picker_player < 0 &&
+                boardRect.contains(Cursor::Pos())) {
                 Vec2 mousePos = Cursor::Pos();
                 const Mino& mino = board.players[current_player].minos[selected_mino_index];
                 
@@ -734,10 +773,11 @@ void Main() {
                 }
                 
                 if (can_place) {
-                    undo_stack.push_back({ board, current_player, consecutive_passes, game_over });
+                    undo_stack.push_back({ board, current_player, consecutive_passes, game_over, ply_count, eval_history.size() });
                     Move move = {bit_pos, selected_mino_index, 0.0, 0};
                     board.put_mino(current_player, move);
                     consecutive_passes = 0;
+                    ply_count++;
                     current_player = (current_player + 1) % N_PLAYERS;
                     selected_mino_index = -1;
                     selected_unique_mino_idx = -1;
@@ -774,6 +814,8 @@ void Main() {
                     ai_progress.store(0.0, std::memory_order_relaxed);
                     ai_live_scores_valid.store(false, std::memory_order_relaxed);
                     undo_stack.clear();
+                    eval_history.clear();
+                    ply_count = 0;
                     consecutive_passes = 0;
                     game_over = false;
                     ai_thinking.store(false);
@@ -789,6 +831,91 @@ void Main() {
             // 閉じるボタン
             if (SimpleGUI::Button(U"閉じる", Vec2(220, 690), 100)) {
                 show_io_panel = false;
+            }
+        }
+
+        // 評価値推移グラフ（右下空きスペース: x=750..1565, y=675..880）
+        {
+            const RectF graphBox(750, 675, 815, 205);
+            graphBox.draw(Color(255, 255, 255));
+            graphBox.drawFrame(1.5, 0, Color(160, 160, 160));
+
+            tinyFont(U"評価値推移（予想最終スコア: -残りマス数）").draw(762, 681, Color(50, 50, 50));
+
+            // 凡例（右上）
+            for (int p = 0; p < N_PLAYERS; ++p) {
+                double lx = 1230 + p * 82;
+                RectF(lx, 685, 14, 10).draw(PlayerColors[p]);
+                tinyFont(U"P{}"_fmt(p)).draw(lx + 18, 681, Color(50, 50, 50));
+            }
+
+            const double plotX = 796.0;
+            const double plotY = 706.0;
+            const double plotW = 752.0;
+            const double plotH = 150.0;
+            RectF(plotX, plotY, plotW, plotH).draw(Color(250, 250, 252));
+            RectF(plotX, plotY, plotW, plotH).drawFrame(1.0, 0, Color(200, 200, 205));
+
+            // グラフ用データ点（確定履歴 + 思考中リアルタイム点）
+            std::vector<EvalPoint> pts = eval_history;
+            if (!game_over && ai_thinking.load() && ai_live_scores_valid.load(std::memory_order_relaxed)) {
+                EvalPoint livePt;
+                livePt.ply = ply_count + 1;
+                for (int p = 0; p < N_PLAYERS; ++p) livePt.scores[p] = ai_live_scores[p].load(std::memory_order_relaxed);
+                pts.push_back(livePt);
+            }
+
+            // Y軸範囲決定（上限0、下限は最小スコアに合わせて10刻みで自動調整）
+            double yMax = 0.0;
+            double yMin = -40.0;
+            for (const auto& ep : pts) {
+                for (int p = 0; p < N_PLAYERS; ++p) {
+                    if (ep.scores[p] < yMin) yMin = ep.scores[p];
+                }
+            }
+            yMin = std::floor(yMin / 10.0) * 10.0;
+            if (yMin < -90.0) yMin = -90.0;
+
+            // 横グリッド線（10点刻み）
+            int yStep = (yMin <= -60.0) ? 20 : 10;
+            for (int yv = 0; yv >= static_cast<int>(yMin); yv -= yStep) {
+                double ratio = (yMax - static_cast<double>(yv)) / (yMax - yMin);
+                double py = plotY + ratio * plotH;
+                Line(plotX, py, plotX + plotW, py).draw(1.0, Color(225, 225, 230));
+                tinyFont(U"{}"_fmt(yv)).draw(Arg::rightCenter(plotX - 5, py), Color(90, 90, 90));
+            }
+
+            if (pts.empty()) {
+                smallFont(U"AI思考開始後に評価値推移を表示します").drawAt(plotX + plotW / 2.0, plotY + plotH / 2.0, Color(150, 150, 150));
+            } else {
+                int maxPly = std::max(10, pts.back().ply);
+                int minPly = pts.front().ply;
+                if (minPly > 1) minPly = 1;
+
+                // X軸目盛
+                int xStep = (maxPly <= 20) ? 5 : 10;
+                for (int xv = xStep; xv <= maxPly; xv += xStep) {
+                    double xr = static_cast<double>(xv - minPly) / static_cast<double>(std::max(1, maxPly - minPly));
+                    double px = plotX + xr * plotW;
+                    Line(px, plotY, px, plotY + plotH).draw(1.0, Color(235, 235, 240));
+                    tinyFont(U"{}手"_fmt(xv)).draw(Arg::topCenter(px, plotY + plotH + 2), Color(90, 90, 90));
+                }
+
+                // 各プレイヤーの折れ線を描画
+                for (int p = 0; p < N_PLAYERS; ++p) {
+                    for (size_t i = 0; i < pts.size(); ++i) {
+                        double xr = static_cast<double>(pts[i].ply - minPly) / static_cast<double>(std::max(1, maxPly - minPly));
+                        double yr = (yMax - Math::Clamp(pts[i].scores[p], yMin, yMax)) / (yMax - yMin);
+                        Vec2 curPos(plotX + xr * plotW, plotY + yr * plotH);
+                        if (i > 0) {
+                            double pxr = static_cast<double>(pts[i - 1].ply - minPly) / static_cast<double>(std::max(1, maxPly - minPly));
+                            double pyr = (yMax - Math::Clamp(pts[i - 1].scores[p], yMin, yMax)) / (yMax - yMin);
+                            Vec2 prevPos(plotX + pxr * plotW, plotY + pyr * plotH);
+                            Line(prevPos, curPos).draw(2.2, PlayerColors[p]);
+                        }
+                        Circle(curPos, 3.0).draw(PlayerColors[p]);
+                    }
+                }
             }
         }
 
