@@ -335,6 +335,37 @@ void Main() {
     Move ai_move = {-1, -1, 0.0, 0};
     int ai_move_player = -1;
     std::thread ai_thread;
+
+    // 人間手番時のバックグラウンド評価スレッド状態
+    std::atomic<bool> bg_eval_running(false);
+    std::atomic<bool> bg_eval_cancel(false);
+    std::atomic<bool> bg_eval_done(false);
+    int bg_eval_started_ply = -1;
+    int bg_eval_done_ply = -1;
+    double bg_eval_done_scores[N_PLAYERS] = { 0.0, 0.0, 0.0, 0.0 };
+    std::mutex bg_eval_mutex;
+    std::thread bg_eval_thread;
+
+    auto stop_bg_eval = [&]() {
+        bg_eval_cancel.store(true, std::memory_order_relaxed);
+        if (bg_eval_thread.joinable()) {
+            bg_eval_thread.join();
+        }
+        bg_eval_running.store(false, std::memory_order_relaxed);
+        bg_eval_done.store(false, std::memory_order_relaxed);
+        bg_eval_cancel.store(false, std::memory_order_relaxed);
+    };
+
+    auto record_eval_point = [&](int ply, const double scores[N_PLAYERS]) {
+        if (!eval_history.empty() && eval_history.back().ply == ply) {
+            for (int p = 0; p < N_PLAYERS; ++p) eval_history.back().scores[p] = scores[p];
+        } else {
+            EvalPoint ep;
+            ep.ply = ply;
+            for (int p = 0; p < N_PLAYERS; ++p) ep.scores[p] = scores[p];
+            eval_history.push_back(ep);
+        }
+    };
     
     // 盤面入出力用のUI状態
     TextAreaEditState textAreaState;
@@ -372,21 +403,81 @@ void Main() {
                 current_player = (current_player + 1) % N_PLAYERS;
                 if (consecutive_passes >= N_PLAYERS) {
                     game_over = true;
-                    EvalPoint ep;
-                    ep.ply = ply_count;
-                    for (int p = 0; p < N_PLAYERS; ++p) ep.scores[p] = static_cast<double>(board.calculate_score(p));
-                    eval_history.push_back(ep);
+                    double fsc[N_PLAYERS];
+                    for (int p = 0; p < N_PLAYERS; ++p) fsc[p] = static_cast<double>(board.calculate_score(p));
+                    record_eval_point(ply_count, fsc);
                 } else if (ai_live_scores_valid.load(std::memory_order_relaxed)) {
-                    EvalPoint ep;
-                    ep.ply = ply_count;
-                    for (int p = 0; p < N_PLAYERS; ++p) ep.scores[p] = ai_live_scores[p].load(std::memory_order_relaxed);
-                    eval_history.push_back(ep);
+                    double lsc[N_PLAYERS];
+                    for (int p = 0; p < N_PLAYERS; ++p) lsc[p] = ai_live_scores[p].load(std::memory_order_relaxed);
+                    record_eval_point(ply_count, lsc);
                 }
+            }
+        }
+
+        // バックグラウンド評価の完了結果を履歴へ反映
+        if (bg_eval_done.load()) {
+            double sc[N_PLAYERS];
+            int done_ply = -1;
+            {
+                std::lock_guard<std::mutex> lock(bg_eval_mutex);
+                for (int p = 0; p < N_PLAYERS; ++p) sc[p] = bg_eval_done_scores[p];
+                done_ply = bg_eval_done_ply;
+                bg_eval_done.store(false);
+            }
+            if (bg_eval_thread.joinable()) {
+                bg_eval_thread.join();
+            }
+            if (!game_over && done_ply == ply_count) {
+                record_eval_point(done_ply, sc);
+            }
+        }
+
+        // 人間手番時はバックグラウンドで局面評価を1回実行（グラフ・予想最終スコア更新用）
+        if (!game_over && !is_ai[current_player] && !ai_thinking.load() && !ai_move_ready.load()) {
+            if (!bg_eval_running.load() && bg_eval_started_ply != ply_count) {
+                if (bg_eval_thread.joinable()) {
+                    bg_eval_thread.join();
+                }
+                bg_eval_running.store(true);
+                bg_eval_cancel.store(false, std::memory_order_relaxed);
+                bg_eval_done.store(false, std::memory_order_relaxed);
+                bg_eval_started_ply = ply_count;
+
+                Board board_copy = board;
+                int player_copy = current_player;
+                int ply_copy = ply_count;
+                uint64_t limit_ms = static_cast<uint64_t>(Math::Round(std::min(max_think_sec, 3.0) * 1000.0));
+                if (limit_ms < 200) limit_ms = 200;
+                int hw = static_cast<int>(std::thread::hardware_concurrency());
+                int bg_threads = std::max(1, hw / 2);
+
+                bg_eval_thread = std::thread([&, board_copy, player_copy, ply_copy, limit_ms, bg_threads]() mutable {
+                    blokus_engine::SearchConfig cfg;
+                    cfg.time_limit_ms = limit_ms;
+                    cfg.num_threads = bg_threads;
+                    cfg.verbose = false;
+                    cfg.cancel_flag = &bg_eval_cancel;
+                    cfg.live_expected_scores = ai_live_scores;
+                    cfg.live_scores_valid = &ai_live_scores_valid;
+                    blokus_engine::SearchStats st;
+                    blokus_engine::search_best_move(board_copy, player_copy, cfg, &st);
+                    if (!bg_eval_cancel.load(std::memory_order_relaxed)) {
+                        std::lock_guard<std::mutex> lock(bg_eval_mutex);
+                        for (int p = 0; p < N_PLAYERS; ++p) bg_eval_done_scores[p] = st.expected_final_scores[p];
+                        bg_eval_done_ply = ply_copy;
+                        bg_eval_done.store(true);
+                    }
+                    bg_eval_running.store(false);
+                });
             }
         }
 
         // AIの手番処理
         if (!game_over && is_ai[current_player] && !ai_thinking.load() && !ai_move_ready.load()) {
+            // バックグラウンド評価が動いていれば先に停止
+            stop_bg_eval();
+            bg_eval_started_ply = -1;
+
             // 前のスレッドが残っていたらjoin
             if (ai_thread.joinable()) {
                 ai_thread.join();
@@ -471,6 +562,13 @@ void Main() {
         if (!game_over && !is_ai[current_player] && !ai_thinking.load()) {
             if (SimpleGUI::Button(U"パス", Vec2(400, 45), 100)) {
                 clicked_ui_this_frame = true;
+                stop_bg_eval();
+                bg_eval_started_ply = -1;
+                if (ai_live_scores_valid.load(std::memory_order_relaxed)) {
+                    double lsc[N_PLAYERS];
+                    for (int p = 0; p < N_PLAYERS; ++p) lsc[p] = ai_live_scores[p].load(std::memory_order_relaxed);
+                    record_eval_point(ply_count, lsc);
+                }
                 undo_stack.push_back({ board, current_player, consecutive_passes, game_over, ply_count, eval_history.size() });
                 Move pass_move = {-1, MINO_IDX_PASS, 0.0, 0};
                 board.history[current_player].push_back(pass_move);
@@ -489,7 +587,9 @@ void Main() {
 
         // 待ったボタン（人間手番がある場合は直前の人間手番まで戻す）
         if (SimpleGUI::Button(U"待った", Vec2(630, 45), 100, !undo_stack.empty())) {
-            // AI思考中なら中断して待機
+            // バックグラウンド評価・AI思考中なら中断して待機
+            stop_bg_eval();
+            bg_eval_started_ply = -1;
             ai_cancel.store(true, std::memory_order_relaxed);
             if (ai_thread.joinable()) {
                 ai_thread.join();
@@ -773,6 +873,13 @@ void Main() {
                 }
                 
                 if (can_place) {
+                    stop_bg_eval();
+                    bg_eval_started_ply = -1;
+                    if (ai_live_scores_valid.load(std::memory_order_relaxed)) {
+                        double lsc[N_PLAYERS];
+                        for (int p = 0; p < N_PLAYERS; ++p) lsc[p] = ai_live_scores[p].load(std::memory_order_relaxed);
+                        record_eval_point(ply_count, lsc);
+                    }
                     undo_stack.push_back({ board, current_player, consecutive_passes, game_over, ply_count, eval_history.size() });
                     Move move = {bit_pos, selected_mino_index, 0.0, 0};
                     board.put_mino(current_player, move);
@@ -805,7 +912,9 @@ void Main() {
             // 入力ボタン
             if (SimpleGUI::Button(U"盤面を復元", Vec2(60, 690), 150)) {
                 if (TextToBoard(textAreaState.text, board, current_player)) {
-                    // 復元成功（思考中なら中断して待機）
+                    // 復元成功（思考中・バックグラウンド評価中なら中断して待機）
+                    stop_bg_eval();
+                    bg_eval_started_ply = -1;
                     ai_cancel.store(true, std::memory_order_relaxed);
                     if (ai_thread.joinable()) {
                         ai_thread.join();
@@ -856,13 +965,24 @@ void Main() {
             RectF(plotX, plotY, plotW, plotH).draw(Color(250, 250, 252));
             RectF(plotX, plotY, plotW, plotH).drawFrame(1.0, 0, Color(200, 200, 205));
 
-            // グラフ用データ点（確定履歴 + 思考中リアルタイム点）
+            // グラフ用データ点（確定履歴 + 思考中/人間手番バックグラウンド評価のリアルタイム点）
             std::vector<EvalPoint> pts = eval_history;
-            if (!game_over && ai_thinking.load() && ai_live_scores_valid.load(std::memory_order_relaxed)) {
-                EvalPoint livePt;
-                livePt.ply = ply_count + 1;
-                for (int p = 0; p < N_PLAYERS; ++p) livePt.scores[p] = ai_live_scores[p].load(std::memory_order_relaxed);
-                pts.push_back(livePt);
+            if (!game_over && ai_live_scores_valid.load(std::memory_order_relaxed)) {
+                if (ai_thinking.load()) {
+                    EvalPoint livePt;
+                    livePt.ply = ply_count + 1;
+                    for (int p = 0; p < N_PLAYERS; ++p) livePt.scores[p] = ai_live_scores[p].load(std::memory_order_relaxed);
+                    pts.push_back(livePt);
+                } else if (bg_eval_running.load()) {
+                    if (!pts.empty() && pts.back().ply == ply_count) {
+                        for (int p = 0; p < N_PLAYERS; ++p) pts.back().scores[p] = ai_live_scores[p].load(std::memory_order_relaxed);
+                    } else {
+                        EvalPoint livePt;
+                        livePt.ply = ply_count;
+                        for (int p = 0; p < N_PLAYERS; ++p) livePt.scores[p] = ai_live_scores[p].load(std::memory_order_relaxed);
+                        pts.push_back(livePt);
+                    }
+                }
             }
 
             // Y軸範囲決定（上限0、下限は最小スコアに合わせて10刻みで自動調整）
@@ -889,8 +1009,7 @@ void Main() {
                 smallFont(U"AI思考開始後に評価値推移を表示します").drawAt(plotX + plotW / 2.0, plotY + plotH / 2.0, Color(150, 150, 150));
             } else {
                 int maxPly = std::max(10, pts.back().ply);
-                int minPly = pts.front().ply;
-                if (minPly > 1) minPly = 1;
+                int minPly = std::min(0, pts.front().ply);
 
                 // X軸目盛
                 int xStep = (maxPly <= 20) ? 5 : 10;
@@ -992,7 +1111,8 @@ void Main() {
         }
     }
     
-    // メインループ終了時、AIスレッドが動いていたら中断してjoin
+    // メインループ終了時、バックグラウンド評価・AIスレッドが動いていたら中断してjoin
+    stop_bg_eval();
     if (ai_thread.joinable()) {
         ai_cancel.store(true, std::memory_order_relaxed);
         ai_thinking.store(false);
