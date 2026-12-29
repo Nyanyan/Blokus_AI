@@ -30,10 +30,12 @@ Color PlayerColors[N_PLAYERS] = {
     ColorPalette[3].color  // プレイヤー3: 青
 };
 
-// ミノの範囲情報を格納する構造体
+// ミノの範囲・重心情報を格納する構造体
 struct MinoBounds {
     int minRow, minCol;
     int width, height;
+    double centroidCol; // グリッド座標系（0始まり、セル中心基準）での重心X
+    double centroidRow; // グリッド座標系（0始まり、セル中心基準）での重心Y
 };
 
 // 各ミノの範囲情報をキャッシュ
@@ -41,6 +43,7 @@ std::vector<MinoBounds> all_minos_bounds;
 
 // ミノをグリッドに描画する関数
 void DrawMinoOnGrid(const Mino& mino, int pos, const Color& color, double gridX, double gridY, double cellSize, double alpha = 1.0) {
+    if (pos < 0 || pos >= BOARD_BIT_SIZE) return;
     auto shifted_mino = mino << pos;
     for (int bit_pos = 0; bit_pos < BOARD_BIT_SIZE; ++bit_pos) {
         if (shifted_mino.mino[FIL_IDX][bit_pos]) {
@@ -55,12 +58,14 @@ void DrawMinoOnGrid(const Mino& mino, int pos, const Color& color, double gridX,
     }
 }
 
-// すべてのミノの範囲情報を事前計算する関数
+// すべてのミノの範囲・重心情報を事前計算する関数
 void init_minos_bounds() {
     all_minos_bounds.resize(all_minos.size());
     for (size_t i = 0; i < all_minos.size(); ++i) {
         const Mino& mino = all_minos[i];
         int minRow = BOARD_SIZE + 1, maxRow = 0, minCol = BOARD_SIZE + 1, maxCol = 0;
+        double sumRow = 0.0, sumCol = 0.0;
+        int cellCount = 0;
         for (int bit_pos = 0; bit_pos < BOARD_BIT_SIZE; ++bit_pos) {
             if (mino.mino[FIL_IDX][bit_pos]) {
                 int row = bit_pos / BOARD_WITH_WALL_SIZE;
@@ -69,20 +74,45 @@ void init_minos_bounds() {
                 maxRow = std::max(maxRow, row);
                 minCol = std::min(minCol, col);
                 maxCol = std::max(maxCol, col);
+                // 盤面内セル (row=1..BOARD_SIZE, col=1..BOARD_SIZE) の中心はグリッド座標 (col - 0.5, row - 0.5)
+                sumRow += static_cast<double>(row) - 0.5;
+                sumCol += static_cast<double>(col) - 0.5;
+                cellCount++;
             }
         }
         all_minos_bounds[i].minRow = minRow;
         all_minos_bounds[i].minCol = minCol;
         all_minos_bounds[i].width = maxCol - minCol + 1;
         all_minos_bounds[i].height = maxRow - minRow + 1;
+        all_minos_bounds[i].centroidCol = (cellCount > 0) ? (sumCol / cellCount) : 0.5;
+        all_minos_bounds[i].centroidRow = (cellCount > 0) ? (sumRow / cellCount) : 0.5;
     }
 }
 
-// ミノの中心位置（FIL_IDXの範囲の中心）を取得する関数
+// ミノの重心位置（グリッド座標系・セル中心基準）を取得する関数
 Vec2 GetMinoCenterFloat(int mino_index) {
     const MinoBounds& bounds = all_minos_bounds[mino_index];
-    // 範囲の中心を返す（小数点以下も含む）
-    return Vec2(bounds.minCol + bounds.width / 2.0, bounds.minRow + bounds.height / 2.0);
+    return Vec2(bounds.centroidCol, bounds.centroidRow);
+}
+
+// マウスカーソル位置がミノの重心に来るように配置シフト位置 (bit_pos) を計算する関数
+int ComputeMinoBitPosFromCursor(int mino_index, const Vec2& mousePos, double gridX, double gridY, double cellSize) {
+    const MinoBounds& b = all_minos_bounds[mino_index];
+    double mouseCellX = (mousePos.x - gridX) / cellSize;
+    double mouseCellY = (mousePos.y - gridY) / cellSize;
+
+    int dc = static_cast<int>(Math::Round(mouseCellX - b.centroidCol));
+    int dr = static_cast<int>(Math::Round(mouseCellY - b.centroidRow));
+
+    int min_dc = 1 - b.minCol;
+    int max_dc = BOARD_SIZE - (b.minCol + b.width - 1);
+    int min_dr = 1 - b.minRow;
+    int max_dr = BOARD_SIZE - (b.minRow + b.height - 1);
+    dc = std::clamp(dc, min_dc, max_dc);
+    dr = std::clamp(dr, min_dr, max_dr);
+
+    int bit_pos = dr * BOARD_WITH_WALL_SIZE + dc;
+    return (bit_pos >= 0 && bit_pos < BOARD_BIT_SIZE) ? bit_pos : -1;
 }
 
 // ミノを小さく描画する関数（残りミノ表示用）
@@ -676,29 +706,15 @@ void Main() {
             !show_io_panel && open_color_picker_player < 0 && boardRect.contains(Cursor::Pos())) {
             Vec2 mousePos = Cursor::Pos();
             const Mino& mino = board.players[current_player].minos[selected_mino_index];
-            
-            // マウス位置からグリッド座標を計算
-            double mouseCellX = (mousePos.x - gridX) / cellSize;
-            double mouseCellY = (mousePos.y - gridY) / cellSize;
-            
-            // ミノの中心を取得（小数点以下も含む）
-            Vec2 minoCenter = GetMinoCenterFloat(selected_mino_index);
-            
-            // マウス位置がミノの中心になるように、ミノの配置位置（bit_pos）を計算
-            // minoCenterは壁を含む座標なので、1を引いてグリッド座標に変換
-            double centerGridCol = minoCenter.x - 1.0;
-            double centerGridRow = minoCenter.y - 1.0;
-            
-            // マウス位置がミノの中心に来るためのオフセット
-            int targetGridCol = static_cast<int>(Math::Round(mouseCellX - centerGridCol));
-            int targetGridRow = static_cast<int>(Math::Round(mouseCellY - centerGridRow));
-            int bit_pos = (targetGridRow + 1) * BOARD_WITH_WALL_SIZE + (targetGridCol + 1);
+            int bit_pos = ComputeMinoBitPosFromCursor(selected_mino_index, mousePos, gridX, gridY, cellSize);
             
             bool can_place = false;
-            if (board.players[current_player].is_first_move) {
-                can_place = board.puttable_first(mino, bit_pos, current_player);
-            } else {
-                can_place = board.puttable(mino, bit_pos, current_player);
+            if (bit_pos >= 0) {
+                if (board.players[current_player].is_first_move) {
+                    can_place = board.puttable_first(mino, bit_pos, current_player);
+                } else {
+                    can_place = board.puttable(mino, bit_pos, current_player);
+                }
             }
             
             Color previewColor = can_place ? PlayerColors[current_player] : Color(150, 150, 150);
@@ -857,26 +873,15 @@ void Main() {
                 boardRect.contains(Cursor::Pos())) {
                 Vec2 mousePos = Cursor::Pos();
                 const Mino& mino = board.players[current_player].minos[selected_mino_index];
-                
-                // マウス位置からグリッド座標を計算
-                double mouseCellX = (mousePos.x - gridX) / cellSize;
-                double mouseCellY = (mousePos.y - gridY) / cellSize;
-                
-                // ミノの中心を取得
-                Vec2 minoCenter = GetMinoCenterFloat(selected_mino_index);
-                double centerGridCol = minoCenter.x - 1.0;
-                double centerGridRow = minoCenter.y - 1.0;
-                
-                // マウス位置がミノの中心になるように配置位置を計算
-                int targetGridCol = static_cast<int>(Math::Round(mouseCellX - centerGridCol));
-                int targetGridRow = static_cast<int>(Math::Round(mouseCellY - centerGridRow));
-                int bit_pos = (targetGridRow + 1) * BOARD_WITH_WALL_SIZE + (targetGridCol + 1);
+                int bit_pos = ComputeMinoBitPosFromCursor(selected_mino_index, mousePos, gridX, gridY, cellSize);
                 
                 bool can_place = false;
-                if (board.players[current_player].is_first_move) {
-                    can_place = board.puttable_first(mino, bit_pos, current_player);
-                } else {
-                    can_place = board.puttable(mino, bit_pos, current_player);
+                if (bit_pos >= 0) {
+                    if (board.players[current_player].is_first_move) {
+                        can_place = board.puttable_first(mino, bit_pos, current_player);
+                    } else {
+                        can_place = board.puttable(mino, bit_pos, current_player);
+                    }
                 }
                 
                 if (can_place) {
