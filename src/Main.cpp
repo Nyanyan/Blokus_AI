@@ -288,11 +288,18 @@ void Main() {
     Font smallFont(18);
 
     // ゲーム状態
+    struct UndoState {
+        Board board;
+        int current_player;
+        int consecutive_passes;
+        bool game_over;
+    };
     Board board;
     int current_player = 0;
     bool is_ai[N_PLAYERS] = { false, true, true, true }; // プレイヤー0は人間、他はAI
     bool game_over = false;
     int consecutive_passes = 0;
+    std::vector<UndoState> undo_stack;
 
     // UI状態
     int selected_mino_index = -1;
@@ -309,6 +316,9 @@ void Main() {
     std::atomic<bool> ai_move_ready(false);
     std::atomic<double> ai_progress(0.0);
     std::atomic<bool> ai_cancel(false);
+    std::atomic<double> ai_live_scores[N_PLAYERS];
+    for (int i = 0; i < N_PLAYERS; ++i) ai_live_scores[i].store(0.0, std::memory_order_relaxed);
+    std::atomic<bool> ai_live_scores_valid(false);
     double max_think_sec = 3.0; // デフォルト最大思考時間: 3.0秒 (3000ミリ秒)
     int player_color_idx[N_PLAYERS] = { 0, 1, 2, 3 };
     int open_color_picker_player = -1;
@@ -341,6 +351,7 @@ void Main() {
                 ai_thread.join();
             }
             if (!game_over && ready_player == current_player) {
+                undo_stack.push_back({ board, current_player, consecutive_passes, game_over });
                 if (ready_move.mino_index == MINO_IDX_PASS) {
                     board.history[current_player].push_back(ready_move);
                     consecutive_passes++;
@@ -380,6 +391,8 @@ void Main() {
                 cfg.verbose = true;
                 cfg.progress_ratio = &ai_progress;
                 cfg.cancel_flag = &ai_cancel;
+                cfg.live_expected_scores = ai_live_scores;
+                cfg.live_scores_valid = &ai_live_scores_valid;
                 Move move = blokus_engine::search_best_move(board_copy, player_copy, cfg);
                 {
                     std::lock_guard<std::mutex> lock(ai_mutex);
@@ -436,7 +449,8 @@ void Main() {
         // パスボタン（プレイヤー表示の右側）
         if (!game_over && !is_ai[current_player] && !ai_thinking.load()) {
             if (SimpleGUI::Button(U"パス", Vec2(400, 45), 100)) {
-                Move pass_move = {-1, -1, MINO_IDX_PASS};
+                undo_stack.push_back({ board, current_player, consecutive_passes, game_over });
+                Move pass_move = {-1, MINO_IDX_PASS, 0.0, 0};
                 board.history[current_player].push_back(pass_move);
                 consecutive_passes++;
                 current_player = (current_player + 1) % N_PLAYERS;
@@ -448,6 +462,45 @@ void Main() {
         // 盤面入出力ボタン
         if (SimpleGUI::Button(U"盤面I/O", Vec2(520, 45), 100)) {
             show_io_panel = !show_io_panel;
+        }
+
+        // 待ったボタン（人間手番がある場合は直前の人間手番まで戻す）
+        if (SimpleGUI::Button(U"待った", Vec2(630, 45), 100, !undo_stack.empty())) {
+            // AI思考中なら中断して待機
+            ai_cancel.store(true, std::memory_order_relaxed);
+            if (ai_thread.joinable()) {
+                ai_thread.join();
+            }
+            ai_cancel.store(false, std::memory_order_relaxed);
+            ai_thinking.store(false);
+            ai_move_ready.store(false);
+            ai_progress.store(0.0, std::memory_order_relaxed);
+            ai_live_scores_valid.store(false, std::memory_order_relaxed);
+
+            // 履歴に人間手番が含まれているか確認
+            bool has_human_in_stack = false;
+            for (const auto& st : undo_stack) {
+                if (!is_ai[st.current_player]) {
+                    has_human_in_stack = true;
+                    break;
+                }
+            }
+
+            UndoState restored = undo_stack.back();
+            undo_stack.pop_back();
+            if (has_human_in_stack) {
+                while (is_ai[restored.current_player] && !undo_stack.empty()) {
+                    restored = undo_stack.back();
+                    undo_stack.pop_back();
+                }
+            }
+            board = restored.board;
+            current_player = restored.current_player;
+            consecutive_passes = restored.consecutive_passes;
+            game_over = restored.game_over;
+            selected_mino_index = -1;
+            selected_unique_mino_idx = -1;
+            open_color_picker_player = -1;
         }
 
         // グリッドの枠を描画
@@ -531,9 +584,17 @@ void Main() {
                 open_color_picker_player = (open_color_picker_player == player_id) ? -1 : player_id;
             }
             
-            // スコア
+            // 現在スコア・予想最終スコア（評価値）
             int score = board.calculate_score(player_id);
-            smallFont(U"スコア: {}"_fmt(score)).draw(infoX, infoY + 30, Color(50, 50, 50));
+            smallFont(U"現在スコア: {}"_fmt(score)).draw(infoX, infoY + 30, Color(50, 50, 50));
+            if (game_over) {
+                smallFont(U"予想最終: {:.1f}"_fmt(static_cast<double>(score))).draw(infoX + 160, infoY + 30, Color(30, 90, 150));
+            } else if (ai_live_scores_valid.load(std::memory_order_relaxed)) {
+                double est = ai_live_scores[player_id].load(std::memory_order_relaxed);
+                smallFont(U"予想最終: {:.1f}"_fmt(est)).draw(infoX + 160, infoY + 30, Color(30, 90, 150));
+            } else {
+                smallFont(U"予想最終: --").draw(infoX + 160, infoY + 30, Color(130, 130, 130));
+            }
             
             // 残りミノを描画
             double minoX = infoX;
@@ -673,6 +734,7 @@ void Main() {
                 }
                 
                 if (can_place) {
+                    undo_stack.push_back({ board, current_player, consecutive_passes, game_over });
                     Move move = {bit_pos, selected_mino_index, 0.0, 0};
                     board.put_mino(current_player, move);
                     consecutive_passes = 0;
@@ -710,6 +772,8 @@ void Main() {
                     }
                     ai_cancel.store(false, std::memory_order_relaxed);
                     ai_progress.store(0.0, std::memory_order_relaxed);
+                    ai_live_scores_valid.store(false, std::memory_order_relaxed);
+                    undo_stack.clear();
                     consecutive_passes = 0;
                     game_over = false;
                     ai_thinking.store(false);

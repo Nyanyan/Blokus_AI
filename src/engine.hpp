@@ -33,6 +33,8 @@ struct SearchConfig {
     uint64_t seed = 0;              // 0 = random seed
     std::atomic<double>* progress_ratio = nullptr;
     std::atomic<bool>* cancel_flag = nullptr;
+    std::atomic<double>* live_expected_scores = nullptr; // array of N_PLAYERS doubles
+    std::atomic<bool>* live_scores_valid = nullptr;
 };
 
 struct SearchStats {
@@ -42,6 +44,7 @@ struct SearchStats {
     int root_legal_moves = 0;
     int best_visits = 0;
     double best_value = 0.0;
+    double expected_final_scores[N_PLAYERS] = {0.0, 0.0, 0.0, 0.0};
 };
 
 struct MNode {
@@ -154,7 +157,7 @@ struct WorkerTree {
         }
     }
 
-    void run_iteration(const blokus_fast::FastBoard& root_fb, const SearchConfig& cfg) {
+    int run_iteration(const blokus_fast::FastBoard& root_fb, const SearchConfig& cfg, double out_final_scores[N_PLAYERS]) {
         blokus_fast::FastBoard fb = root_fb;
         uint32_t path[128];
         int path_len = 0;
@@ -215,6 +218,10 @@ struct WorkerTree {
             fb.compute_rewards(rewards);
         }
 
+        for (int p = 0; p < N_PLAYERS; ++p) {
+            out_final_scores[p] = -static_cast<double>(fb.remaining_size[p]);
+        }
+
         // 4. Backpropagation (4-player Max^n: update all 4 players' value sums)
         for (int i = 0; i < path_len; ++i) {
             MNode& nd = arena[path[i]];
@@ -223,6 +230,7 @@ struct WorkerTree {
                 nd.value_sum[p] += rewards[p];
             }
         }
+        return (path_len >= 2) ? static_cast<int>(path[1] - 1) : -1;
     }
 };
 
@@ -235,22 +243,31 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
     // Generate root legal moves once
     uint16_t root_buf[2048];
     int n_root = root_fb.generate_legal_placements(player_id, root_buf, 2048);
-    if (n_root == 0) {
+    if (n_root == 0 || n_root == 1) {
+        double est_scores[N_PLAYERS] = {0.0, 0.0, 0.0, 0.0};
+        blokus_fast::FastRng erng((cfg.seed ? cfg.seed : start_time) ^ 0x123456789abcdefULL);
+        blokus_fast::FastBoard after_fb = root_fb;
+        if (n_root == 1) after_fb.apply_placement(player_id, root_buf[0]);
+        const int n_est = 32;
+        for (int k = 0; k < n_est; ++k) {
+            blokus_fast::FastBoard sim = after_fb;
+            sim.smart_playout((player_id + 1) & 3, erng);
+            for (int p = 0; p < N_PLAYERS; ++p) est_scores[p] -= static_cast<double>(sim.remaining_size[p]);
+        }
+        for (int p = 0; p < N_PLAYERS; ++p) {
+            est_scores[p] /= static_cast<double>(n_est);
+            if (cfg.live_expected_scores) cfg.live_expected_scores[p].store(est_scores[p], std::memory_order_relaxed);
+        }
+        if (cfg.live_scores_valid) cfg.live_scores_valid->store(true, std::memory_order_relaxed);
         if (cfg.progress_ratio) cfg.progress_ratio->store(1.0, std::memory_order_relaxed);
         if (out_stats) {
             *out_stats = SearchStats{};
+            out_stats->root_legal_moves = n_root;
             out_stats->elapsed_ms = tim() - start_time;
+            for (int p = 0; p < N_PLAYERS; ++p) out_stats->expected_final_scores[p] = est_scores[p];
         }
-        return {-1, MINO_IDX_PASS, 0.0, 0};
-    }
-    if (n_root == 1) {
+        if (n_root == 0) return {-1, MINO_IDX_PASS, 0.0, 0};
         const auto& pl = tbl.placements[root_buf[0]];
-        if (cfg.progress_ratio) cfg.progress_ratio->store(1.0, std::memory_order_relaxed);
-        if (out_stats) {
-            *out_stats = SearchStats{};
-            out_stats->root_legal_moves = 1;
-            out_stats->elapsed_ms = tim() - start_time;
-        }
         return {pl.pos, pl.mino_index, 1.0, 1};
     }
 
@@ -282,6 +299,8 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
     uint64_t base_seed = cfg.seed ? cfg.seed : (start_time ^ 0x517cc1b727220a95ULL);
     std::vector<std::vector<uint32_t>> thread_visits(n_threads, std::vector<uint32_t>(n_root, 0));
     std::vector<std::vector<double>> thread_values(n_threads, std::vector<double>(n_root, 0.0));
+    std::vector<std::vector<std::array<double, N_PLAYERS>>> thread_scores(
+        n_threads, std::vector<std::array<double, N_PLAYERS>>(n_root, {0.0, 0.0, 0.0, 0.0}));
     std::vector<int> thread_playouts(n_threads, 0);
     std::vector<int> thread_nodes(n_threads, 0);
 
@@ -318,11 +337,25 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
             ch.expanded = 0;
         }
 
+        auto& local_scores = thread_scores[tid];
         int playouts = 0;
         while (true) {
             if (per_thread_limit > 0 && playouts >= per_thread_limit) break;
             if ((playouts & 15) == 0) {
                 if (cfg.cancel_flag && cfg.cancel_flag->load(std::memory_order_relaxed)) break;
+                if (tid == 0 && cfg.live_expected_scores && playouts > 0 && (playouts & 63) == 0) {
+                    int best_ci = 0;
+                    for (int i = 1; i < n_root; ++i) {
+                        if (tree.arena[1 + i].visits > tree.arena[1 + best_ci].visits) best_ci = i;
+                    }
+                    uint32_t bv = tree.arena[1 + best_ci].visits;
+                    if (bv > 0) {
+                        for (int p = 0; p < N_PLAYERS; ++p) {
+                            cfg.live_expected_scores[p].store(local_scores[best_ci][p] / static_cast<double>(bv), std::memory_order_relaxed);
+                        }
+                        if (cfg.live_scores_valid) cfg.live_scores_valid->store(true, std::memory_order_relaxed);
+                    }
+                }
                 if (cfg.time_limit_ms > 0) {
                     uint64_t el = tim() - start_time;
                     if (tid == 0 && cfg.progress_ratio) {
@@ -341,7 +374,11 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
                     cfg.progress_ratio->store(pp, std::memory_order_relaxed);
                 }
             }
-            tree.run_iteration(root_fb, cfg);
+            double fscores[N_PLAYERS];
+            int root_ci = tree.run_iteration(root_fb, cfg, fscores);
+            if (root_ci >= 0 && root_ci < n_root) {
+                for (int p = 0; p < N_PLAYERS; ++p) local_scores[root_ci][p] += fscores[p];
+            }
             playouts++;
         }
 
@@ -367,6 +404,7 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
     // Aggregate across all threads
     std::vector<uint32_t> agg_visits(n_root, 0);
     std::vector<double> agg_values(n_root, 0.0);
+    std::vector<std::array<double, N_PLAYERS>> agg_scores(n_root, {0.0, 0.0, 0.0, 0.0});
     int total_playouts = 0;
     int total_nodes = 0;
     for (int t = 0; t < n_threads; ++t) {
@@ -375,6 +413,7 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
         for (int i = 0; i < n_root; ++i) {
             agg_visits[i] += thread_visits[t][i];
             agg_values[i] += thread_values[t][i];
+            for (int p = 0; p < N_PLAYERS; ++p) agg_scores[i][p] += thread_scores[t][i][p];
         }
     }
 
@@ -393,6 +432,15 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
     const auto& best_pl = tbl.placements[root_scored[best_idx].pl_id];
     double best_q = agg_visits[best_idx] > 0 ? (agg_values[best_idx] / agg_visits[best_idx]) : 0.0;
 
+    double best_exp_scores[N_PLAYERS] = {0.0, 0.0, 0.0, 0.0};
+    if (agg_visits[best_idx] > 0) {
+        for (int p = 0; p < N_PLAYERS; ++p) {
+            best_exp_scores[p] = agg_scores[best_idx][p] / static_cast<double>(agg_visits[best_idx]);
+            if (cfg.live_expected_scores) cfg.live_expected_scores[p].store(best_exp_scores[p], std::memory_order_relaxed);
+        }
+        if (cfg.live_scores_valid) cfg.live_scores_valid->store(true, std::memory_order_relaxed);
+    }
+
     if (out_stats) {
         out_stats->total_playouts = total_playouts;
         out_stats->total_nodes = total_nodes;
@@ -400,6 +448,7 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
         out_stats->root_legal_moves = n_root;
         out_stats->best_visits = static_cast<int>(agg_visits[best_idx]);
         out_stats->best_value = best_q;
+        for (int p = 0; p < N_PLAYERS; ++p) out_stats->expected_final_scores[p] = best_exp_scores[p];
     }
 
     if (cfg.verbose) {
