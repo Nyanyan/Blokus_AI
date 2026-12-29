@@ -399,6 +399,11 @@ void Main() {
                     board.put_mino(current_player, ready_move);
                     consecutive_passes = 0;
                 }
+                if (ai_live_scores_valid.load(std::memory_order_relaxed)) {
+                    double lsc[N_PLAYERS];
+                    for (int p = 0; p < N_PLAYERS; ++p) lsc[p] = ai_live_scores[p].load(std::memory_order_relaxed);
+                    record_eval_point(ply_count, lsc);
+                }
                 ply_count++;
                 current_player = (current_player + 1) % N_PLAYERS;
                 if (consecutive_passes >= N_PLAYERS) {
@@ -406,10 +411,6 @@ void Main() {
                     double fsc[N_PLAYERS];
                     for (int p = 0; p < N_PLAYERS; ++p) fsc[p] = static_cast<double>(board.calculate_score(p));
                     record_eval_point(ply_count, fsc);
-                } else if (ai_live_scores_valid.load(std::memory_order_relaxed)) {
-                    double lsc[N_PLAYERS];
-                    for (int p = 0; p < N_PLAYERS; ++p) lsc[p] = ai_live_scores[p].load(std::memory_order_relaxed);
-                    record_eval_point(ply_count, lsc);
                 }
             }
         }
@@ -575,6 +576,12 @@ void Main() {
                 consecutive_passes++;
                 ply_count++;
                 current_player = (current_player + 1) % N_PLAYERS;
+                if (consecutive_passes >= N_PLAYERS) {
+                    game_over = true;
+                    double fsc[N_PLAYERS];
+                    for (int p = 0; p < N_PLAYERS; ++p) fsc[p] = static_cast<double>(board.calculate_score(p));
+                    record_eval_point(ply_count, fsc);
+                }
                 selected_mino_index = -1;
                 selected_unique_mino_idx = -1;
             }
@@ -965,23 +972,17 @@ void Main() {
             RectF(plotX, plotY, plotW, plotH).draw(Color(250, 250, 252));
             RectF(plotX, plotY, plotW, plotH).drawFrame(1.0, 0, Color(200, 200, 205));
 
-            // グラフ用データ点（確定履歴 + 思考中/人間手番バックグラウンド評価のリアルタイム点）
+            // グラフ用データ点（確定履歴 + 現在手番のAI思考/人間手番バックグラウンド評価のリアルタイム点）
             std::vector<EvalPoint> pts = eval_history;
-            if (!game_over && ai_live_scores_valid.load(std::memory_order_relaxed)) {
-                if (ai_thinking.load()) {
+            if (!game_over && ai_live_scores_valid.load(std::memory_order_relaxed) &&
+                (ai_thinking.load() || bg_eval_running.load() || bg_eval_started_ply == ply_count)) {
+                if (!pts.empty() && pts.back().ply == ply_count) {
+                    for (int p = 0; p < N_PLAYERS; ++p) pts.back().scores[p] = ai_live_scores[p].load(std::memory_order_relaxed);
+                } else {
                     EvalPoint livePt;
-                    livePt.ply = ply_count + 1;
+                    livePt.ply = ply_count;
                     for (int p = 0; p < N_PLAYERS; ++p) livePt.scores[p] = ai_live_scores[p].load(std::memory_order_relaxed);
                     pts.push_back(livePt);
-                } else if (bg_eval_running.load()) {
-                    if (!pts.empty() && pts.back().ply == ply_count) {
-                        for (int p = 0; p < N_PLAYERS; ++p) pts.back().scores[p] = ai_live_scores[p].load(std::memory_order_relaxed);
-                    } else {
-                        EvalPoint livePt;
-                        livePt.ply = ply_count;
-                        for (int p = 0; p < N_PLAYERS; ++p) livePt.scores[p] = ai_live_scores[p].load(std::memory_order_relaxed);
-                        pts.push_back(livePt);
-                    }
                 }
             }
 
@@ -1006,7 +1007,7 @@ void Main() {
             }
 
             if (pts.empty()) {
-                smallFont(U"AI思考開始後に評価値推移を表示します").drawAt(plotX + plotW / 2.0, plotY + plotH / 2.0, Color(150, 150, 150));
+                smallFont(U"評価値を計算中...").drawAt(plotX + plotW / 2.0, plotY + plotH / 2.0, Color(150, 150, 150));
             } else {
                 int maxPly = std::max(10, pts.back().ply);
                 int minPly = std::min(0, pts.front().ply);
