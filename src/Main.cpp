@@ -58,6 +58,44 @@ void DrawMinoOnGrid(const Mino& mino, int pos, const Color& color, double gridX,
     }
 }
 
+// 最後に置いたミノの外周枠線をハイライト描画する関数
+void DrawMinoOutlineOnGrid(const Mino& mino, int pos, double gridX, double gridY, double cellSize) {
+    if (pos < 0 || pos >= BOARD_BIT_SIZE) return;
+    const std::bitset<BOARD_BIT_SIZE> shifted = mino.mino[FIL_IDX] << pos;
+
+    auto drawPass = [&](double thickness, const Color& color) {
+        const double ext = thickness * 0.5;
+        for (int bit_pos = 0; bit_pos < BOARD_BIT_SIZE; ++bit_pos) {
+            if (!shifted[bit_pos]) continue;
+            int row = bit_pos / BOARD_WITH_WALL_SIZE;
+            int col = bit_pos % BOARD_WITH_WALL_SIZE;
+            if (row < 1 || row > BOARD_SIZE || col < 1 || col > BOARD_SIZE) continue;
+
+            double x0 = gridX + (col - 1) * cellSize;
+            double y0 = gridY + (row - 1) * cellSize;
+            double x1 = x0 + cellSize;
+            double y1 = y0 + cellSize;
+
+            if (!shifted[(row - 1) * BOARD_WITH_WALL_SIZE + col]) {
+                Line(x0 - ext, y0, x1 + ext, y0).draw(thickness, color);
+            }
+            if (!shifted[(row + 1) * BOARD_WITH_WALL_SIZE + col]) {
+                Line(x0 - ext, y1, x1 + ext, y1).draw(thickness, color);
+            }
+            if (!shifted[row * BOARD_WITH_WALL_SIZE + (col - 1)]) {
+                Line(x0, y0 - ext, x0, y1 + ext).draw(thickness, color);
+            }
+            if (!shifted[row * BOARD_WITH_WALL_SIZE + (col + 1)]) {
+                Line(x1, y0 - ext, x1, y1 + ext).draw(thickness, color);
+            }
+        }
+    };
+
+    // どのプレイヤー色の上でも視認しやすい黒＋白の二重外周枠線
+    drawPass(4.5, Color(20, 20, 20));
+    drawPass(2.0, Color(255, 255, 255));
+}
+
 // すべてのミノの範囲・重心情報を事前計算する関数
 void init_minos_bounds() {
     all_minos_bounds.resize(all_minos.size());
@@ -765,6 +803,17 @@ void Main() {
                         cell.draw(PlayerColors[player_id]);
                         cell.drawFrame(1, 0, ColorF(0, 0, 0, 0.5));
                     }
+                }
+            }
+        }
+
+        // 各プレイヤーの最後に置いた手を外周枠線でハイライト
+        for (int player_id = 0; player_id < N_PLAYERS; ++player_id) {
+            const auto& hist = board.history[player_id];
+            for (auto it = hist.rbegin(); it != hist.rend(); ++it) {
+                if (it->mino_index >= 0 && it->mino_index < static_cast<int>(all_minos.size()) && it->pos >= 0) {
+                    DrawMinoOutlineOnGrid(all_minos[it->mino_index], it->pos, gridX, gridY, cellSize);
+                    break;
                 }
             }
         }
