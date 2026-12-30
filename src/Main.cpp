@@ -922,8 +922,35 @@ void Main() {
         // 右側に各プレイヤーの情報を表示
         double infoX = gridX + BOARD_SIZE * cellSize + 50;
         double infoY = 100;
+
+        int final_scores[N_PLAYERS] = { 0, 0, 0, 0 };
+        int final_ranks[N_PLAYERS] = { 1, 1, 1, 1 };
+        if (game_over) {
+            for (int p = 0; p < N_PLAYERS; ++p) {
+                final_scores[p] = board.calculate_score(p);
+            }
+            for (int p = 0; p < N_PLAYERS; ++p) {
+                int rank = 1;
+                for (int q = 0; q < N_PLAYERS; ++q) {
+                    if (final_scores[q] > final_scores[p]) {
+                        rank++;
+                    }
+                }
+                final_ranks[p] = rank;
+            }
+        }
         
         for (int player_id = 0; player_id < N_PLAYERS; ++player_id) {
+            // 終局後はプレイヤー名の左側に順位 (#1, #2, ...) を表示
+            if (game_over) {
+                const int r = final_ranks[player_id];
+                Color rankColor = Color(130, 130, 130);
+                if (r == 1) rankColor = Color(200, 140, 0);
+                else if (r == 2) rankColor = Color(95, 105, 120);
+                else if (r == 3) rankColor = Color(165, 98, 48);
+                font(U"#{}"_fmt(r)).draw(Arg::topRight(infoX - 10, infoY), rankColor);
+            }
+
             // プレイヤー情報
             String playerText = U"プレイヤー {}"_fmt(player_id);
             font(playerText).draw(infoX, infoY, PlayerColors[player_id]);
