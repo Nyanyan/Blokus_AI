@@ -807,9 +807,10 @@ struct FastBoard {
                        + 1.35 * static_cast<double>(inner_cnr[p])
                        + 0.70 * static_cast<double>(edge_cnr[p]);
             // Small-piece flexibility bonus (easier to fit remaining squares)
+            const auto& tbl = get_table();
             uint32_t um = usable_pieces[p];
-            if (um & (1u << 0)) cap += 0.6; // monomino
-            if (um & (1u << 1)) cap += 0.4; // domino
+            if (um & (1u << tbl.piece_order_by_size[20])) cap += 0.6; // monomino
+            if (um & (1u << tbl.piece_order_by_size[19])) cap += 0.4; // domino
             if (cap > static_cast<double>(rem)) cap = static_cast<double>(rem);
             out_scores[p] = -static_cast<double>(rem) + cap;
         }
