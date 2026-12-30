@@ -56,13 +56,15 @@ struct alignas(64) SharedNode {
     uint8_t player_to_move;
     uint8_t dead_mask;
     uint8_t is_terminal;
-    std::atomic<uint8_t> expand_state; // 0 = unexpanded, 1 = expanding, 2 = expanded
+    std::atomic<uint8_t> expand_state; // 0 = unexpanded, 1 = expanding, 2 = expanded, 3 = pool-full leaf
     uint16_t num_children;
     uint32_t first_child;
     float prior;
     std::atomic<uint32_t> visits;
     std::atomic<uint32_t> vloss;
     std::atomic<int64_t> value_sum[N_PLAYERS];
+    int8_t terminal_rem[N_PLAYERS];
+    uint8_t is_solved_leaf;
 
     SharedNode() = default;
 
@@ -71,20 +73,29 @@ struct alignas(64) SharedNode {
         player_to_move = p;
         dead_mask = dm;
         is_terminal = 0;
+        is_solved_leaf = 0;
         expand_state.store(0, std::memory_order_relaxed);
         num_children = 0;
         first_child = 0;
         prior = pr;
         visits.store(0, std::memory_order_relaxed);
         vloss.store(0, std::memory_order_relaxed);
-        for (int k = 0; k < N_PLAYERS; ++k) value_sum[k].store(0, std::memory_order_relaxed);
+        for (int k = 0; k < N_PLAYERS; ++k) {
+            value_sum[k].store(0, std::memory_order_relaxed);
+            terminal_rem[k] = 0;
+        }
     }
 };
+static_assert(sizeof(SharedNode) == 64, "SharedNode must remain 64 bytes");
 
-struct ScoredMove {
-    uint16_t pl_id;
-    float score;
-};
+inline uint8_t next_alive_player(uint8_t p, uint8_t dead_mask) {
+    uint8_t nxt = static_cast<uint8_t>((p + 1) & 3);
+    for (int i = 0; i < N_PLAYERS; ++i) {
+        if (!(dead_mask & (1u << nxt))) return nxt;
+        nxt = static_cast<uint8_t>((nxt + 1) & 3);
+    }
+    return nxt;
+}
 
 inline uint64_t mix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
@@ -92,6 +103,85 @@ inline uint64_t mix64(uint64_t x) {
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31);
 }
+
+// Stack-only mini SoloSolver for solving 1-alive-player leaves inside SharedTree (zero heap allocation)
+struct MiniSoloSolver {
+    static constexpr uint32_t MINI_TT_MASK = 255u;
+    int player_id;
+    int best_rem;
+    int nodes;
+    int node_limit;
+    uint32_t mono_bit;
+    uint64_t visited_tt[MINI_TT_MASK + 1u];
+
+    void init(int p, int init_rem, int limit) {
+        player_id = p;
+        best_rem = init_rem;
+        nodes = 0;
+        node_limit = limit;
+        mono_bit = (1u << blokus_fast::get_table().piece_order_by_size[20]);
+        for (uint32_t i = 0; i <= MINI_TT_MASK; ++i) visited_tt[i] = 0ULL;
+    }
+
+    void dfs(const blokus_fast::FastBoard& fb, int depth) {
+        if (fb.remaining_size[player_id] < best_rem) {
+            best_rem = fb.remaining_size[player_id];
+            if (best_rem == 0) return;
+        }
+        nodes++;
+        if (nodes >= node_limit) return;
+
+        if (depth > 0) {
+            uint64_t h = mix64(static_cast<uint64_t>(fb.usable_pieces[player_id]));
+            const uint32_t* pf = fb.forbidden[player_id];
+            const uint32_t* pc = fb.corners[player_id];
+            for (int r = 0; r < BOARD_SIZE; ++r) {
+                h = mix64(h ^ (static_cast<uint64_t>(pf[r]) | (static_cast<uint64_t>(pc[r]) << 32)));
+            }
+            h |= 1ULL;
+            if (visited_tt[h & MINI_TT_MASK] == h) return;
+            visited_tt[h & MINI_TT_MASK] = h;
+        }
+
+        int avail_cells = 0;
+        const uint32_t* p_forb = fb.forbidden[player_id];
+        for (int r = 0; r < BOARD_SIZE; ++r) {
+            avail_cells += blokus_fast::popcount32((~p_forb[r]) & blokus_fast::ROW_MASK);
+        }
+        if (fb.remaining_size[player_id] - avail_cells >= best_rem) return;
+
+        uint16_t buf[128];
+        int n = fb.generate_legal_placements(player_id, buf, 128);
+        if (n == 0) return;
+
+        const auto& tbl = blokus_fast::get_table();
+        int cap = std::min(n, 16);
+        for (int i = 0; i < cap; ++i) {
+            // Simple size-descending pick for fast bound tightening
+            int best_j = i;
+            uint8_t best_sz = tbl.placements[buf[i]].size;
+            for (int j = i + 1; j < n; ++j) {
+                if (tbl.placements[buf[j]].size > best_sz) {
+                    best_sz = tbl.placements[buf[j]].size;
+                    best_j = j;
+                }
+            }
+            if (best_j != i) std::swap(buf[i], buf[best_j]);
+            blokus_fast::FastBoard nxt = fb;
+            nxt.apply_placement(player_id, buf[i]);
+            if (!(nxt.usable_pieces[player_id] & mono_bit)) {
+                nxt.absorb_isolated_corners(player_id);
+            }
+            dfs(nxt, depth + 1);
+            if (best_rem == 0 || nodes >= node_limit) return;
+        }
+    }
+};
+
+struct ScoredMove {
+    uint16_t pl_id;
+    float score;
+};
 
 inline uint64_t hash_solo_state(const blokus_fast::FastBoard& fb, int p) {
     uint64_t h = mix64(static_cast<uint64_t>(fb.usable_pieces[p]) | (static_cast<uint64_t>(p) << 32));
@@ -448,16 +538,37 @@ struct SharedTree {
         uint8_t player = node.player_to_move;
         uint8_t dead = node.dead_mask;
 
+        fb.prune_all_dead_corners(dead);
         bool term = advance_to_playable(fb, player, dead, move_buf, n_moves);
         node.player_to_move = player;
         node.dead_mask = dead;
 
         if (term || n_moves == 0) {
+            for (int k = 0; k < N_PLAYERS; ++k) node.terminal_rem[k] = fb.remaining_size[k];
+            node.is_solved_leaf = 1;
             node.is_terminal = 1;
             node.num_children = 0;
             node.first_child = 0;
             node.expand_state.store(2, std::memory_order_release);
             return true;
+        }
+
+        // Exact solo-leaf solver when only 1 player remains alive and branching is small
+        if (((dead | (1u << player)) == 0x0F) && n_moves <= 16) {
+            MiniSoloSolver ms;
+            ms.init(player, fb.remaining_size[player], 512);
+            ms.dfs(fb, 0);
+            if (ms.nodes < ms.node_limit || ms.best_rem == 0) {
+                for (int k = 0; k < N_PLAYERS; ++k) {
+                    node.terminal_rem[k] = (k == player) ? static_cast<int8_t>(ms.best_rem) : fb.remaining_size[k];
+                }
+                node.is_solved_leaf = 1;
+                node.is_terminal = 1;
+                node.num_children = 0;
+                node.first_child = 0;
+                node.expand_state.store(2, std::memory_order_release);
+                return true;
+            }
         }
 
         // Depth-aware child cap to avoid pool exhaustion at long time controls
@@ -504,7 +615,7 @@ struct SharedTree {
         }
         float inv_sum = static_cast<float>(1.0 / sum_exp);
 
-        uint8_t next_p = static_cast<uint8_t>((player + 1) & 3);
+        uint8_t next_p = next_alive_player(player, dead);
         for (int i = 0; i < keep; ++i) {
             arena[fc + i].init_child(scored[i].pl_id, next_p, dead, priors[i] * inv_sum);
         }
@@ -586,6 +697,9 @@ struct SharedTree {
         double rewards[N_PLAYERS];
         bool reached_terminal = true;
         if (arena[cur].expand_state.load(std::memory_order_acquire) == 2 && arena[cur].is_terminal) {
+            if (arena[cur].is_solved_leaf) {
+                for (int p = 0; p < N_PLAYERS; ++p) fb.remaining_size[p] = arena[cur].terminal_rem[p];
+            }
             fb.compute_rewards(rewards);
         } else {
             if (cfg.use_smart_playout) {
@@ -800,7 +914,7 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
     root.num_children = static_cast<uint16_t>(n_root);
     root.expand_state.store(2, std::memory_order_release);
 
-    uint8_t next_p = static_cast<uint8_t>((player_id + 1) & 3);
+    uint8_t next_p = next_alive_player(static_cast<uint8_t>(player_id), root_dead_mask);
     for (int i = 0; i < n_root; ++i) {
         tree.arena[1 + i].init_child(root_scored[i].pl_id, next_p, root_dead_mask, root_priors[i]);
     }
