@@ -2,6 +2,7 @@
 
 #include "board.hpp"
 #include "fast_board.hpp"
+#include "nnue.hpp"
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -30,6 +31,11 @@ struct SearchConfig {
     float prior_temp = 2.8f;
     bool use_smart_playout = true;
     int playout_horizon = 0;       // 0 or >=200 = full playout; e.g. 16 = truncated + Voronoi eval
+    bool use_nnue = true;          // Use NNUE value evaluator when blokus_nnue.bin is loaded
+    float nnue_blend = 1.0f;       // 1.0 = pure NNUE leaf eval, (0,1) = blend NNUE + smart_playout
+    bool nnue_at_horizon = false;  // When playout_horizon > 0, use NNUE at truncated playout horizon
+    int nnue_expand_visits = 3;    // Expansion visit threshold in pure NNUE mode
+    const blokus_nnue::Evaluator* nnue_eval_override = nullptr; // Optional custom evaluator for H2H testing
     bool verbose = true;
     uint64_t seed = 0;              // 0 = random seed
     std::atomic<double>* progress_ratio = nullptr;
@@ -680,8 +686,14 @@ struct SharedTree {
         }
 
         // 2. Expansion
+        const auto& nnue_ev = cfg.nnue_eval_override ? *cfg.nnue_eval_override : blokus_nnue::get_evaluator();
+        int cur_ply = static_cast<int>(fb.move_count[0]) + static_cast<int>(fb.move_count[1])
+                    + static_cast<int>(fb.move_count[2]) + static_cast<int>(fb.move_count[3]);
+        const bool nnue_leaf = cfg.use_nnue && nnue_ev.loaded && (cfg.nnue_blend > 0.0f) && (cur_ply < 56);
+        const bool nnue_hor = cfg.use_nnue && nnue_ev.loaded && cfg.nnue_at_horizon && (cfg.playout_horizon > 0);
+        const int expand_thresh = (nnue_leaf && cfg.nnue_blend >= 0.999f) ? cfg.nnue_expand_visits : 3;
         if (arena[cur].expand_state.load(std::memory_order_acquire) == 0 &&
-            arena[cur].visits.load(std::memory_order_relaxed) >= 3) {
+            arena[cur].visits.load(std::memory_order_relaxed) >= expand_thresh) {
             if (try_expand_node(cur, fb, cfg, path_len - 1)) {
                 if (!arena[cur].is_terminal && arena[cur].num_children > 0) {
                     uint32_t best_child = arena[cur].first_child;
@@ -693,7 +705,23 @@ struct SharedTree {
             }
         }
 
-        // 3. Simulation (truncated smart playout + bitboard Voronoi territory evaluation)
+        // 3. Leaf evaluation (exact terminal / NNUE / smart playout / hybrid)
+        auto eval_nnue_rewards = [&](const blokus_fast::FastBoard& b, int turn_p, uint8_t dmask,
+                                     double r_out[N_PLAYERS], double sc_out[N_PLAYERS]) {
+            blokus_fast::FastBoard clean_b = b;
+            clean_b.prune_all_dead_corners(dmask);
+            double nn_ws[N_PLAYERS];
+            nnue_ev.evaluate(clean_b, turn_p, dmask, nn_ws, sc_out);
+            double sum_sc = sc_out[0] + sc_out[1] + sc_out[2] + sc_out[3];
+            for (int p = 0; p < N_PLAYERS; ++p) {
+                double avg_other = (sum_sc - sc_out[p]) * (1.0 / 3.0);
+                double sc_norm = (sc_out[p] - avg_other) / 30.0 + 0.5;
+                if (sc_norm < 0.0) sc_norm = 0.0;
+                else if (sc_norm > 1.0) sc_norm = 1.0;
+                r_out[p] = 0.72 * nn_ws[p] + 0.28 * sc_norm;
+            }
+        };
+
         double rewards[N_PLAYERS];
         bool reached_terminal = true;
         if (arena[cur].expand_state.load(std::memory_order_acquire) == 2 && arena[cur].is_terminal) {
@@ -701,15 +729,50 @@ struct SharedTree {
                 for (int p = 0; p < N_PLAYERS; ++p) fb.remaining_size[p] = arena[cur].terminal_rem[p];
             }
             fb.compute_rewards(rewards);
-        } else {
-            if (cfg.use_smart_playout) {
+        } else if (nnue_leaf) {
+            double nn_scores[N_PLAYERS], nn_rewards[N_PLAYERS];
+            eval_nnue_rewards(fb, arena[cur].player_to_move, arena[cur].dead_mask, nn_rewards, nn_scores);
+            if (cfg.nnue_blend >= 0.999f) {
+                for (int p = 0; p < N_PLAYERS; ++p) {
+                    rewards[p] = nn_rewards[p];
+                    out_final_scores[p] = nn_scores[p];
+                }
+                reached_terminal = false;
+            } else {
                 int h = (cfg.playout_horizon > 0) ? cfg.playout_horizon : 200;
+                bool po_term = fb.smart_playout(arena[cur].player_to_move, rng, h, arena[cur].dead_mask);
+                double po_rewards[N_PLAYERS];
+                double po_scores[N_PLAYERS];
+                if (po_term) {
+                    fb.compute_rewards(po_rewards);
+                    for (int p = 0; p < N_PLAYERS; ++p) po_scores[p] = -static_cast<double>(fb.remaining_size[p]);
+                } else if (nnue_hor) {
+                    int end_turn = (arena[cur].player_to_move + h) & 3;
+                    eval_nnue_rewards(fb, end_turn, arena[cur].dead_mask, po_rewards, po_scores);
+                } else {
+                    fb.evaluate_heuristic_scores(po_scores);
+                    blokus_fast::FastBoard::compute_rewards_from_scores(po_scores, po_rewards);
+                }
+                double w = static_cast<double>(cfg.nnue_blend);
+                double iw = 1.0 - w;
+                for (int p = 0; p < N_PLAYERS; ++p) {
+                    rewards[p] = w * nn_rewards[p] + iw * po_rewards[p];
+                    out_final_scores[p] = w * nn_scores[p] + iw * po_scores[p];
+                }
+                reached_terminal = false;
+            }
+        } else {
+            int h = (cfg.playout_horizon > 0) ? cfg.playout_horizon : 200;
+            if (cfg.use_smart_playout) {
                 reached_terminal = fb.smart_playout(arena[cur].player_to_move, rng, h, arena[cur].dead_mask);
             } else {
                 fb.random_playout(arena[cur].player_to_move, rng);
             }
             if (reached_terminal) {
                 fb.compute_rewards(rewards);
+            } else if (nnue_hor) {
+                int end_turn = (arena[cur].player_to_move + h) & 3;
+                eval_nnue_rewards(fb, end_turn, arena[cur].dead_mask, rewards, out_final_scores);
             } else {
                 double est_scores[N_PLAYERS];
                 fb.evaluate_heuristic_scores(est_scores);
