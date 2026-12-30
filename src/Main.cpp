@@ -1224,20 +1224,47 @@ void Main() {
                 }
             }
 
-            // Y軸範囲決定（上限0、下限は最小スコアに合わせて10刻みで自動調整）
+            // Y軸範囲決定（全データ点が収まりつつ可能な限り拡大するよう上下限と目盛幅を動的調整）
             double yMax = 0.0;
-            double yMin = -40.0;
-            for (const auto& ep : pts) {
-                for (int p = 0; p < N_PLAYERS; ++p) {
-                    if (ep.scores[p] < yMin) yMin = ep.scores[p];
+            double yMin = -30.0;
+            int yStep = 10;
+            if (!pts.empty()) {
+                double dataMin = pts[0].scores[0];
+                double dataMax = pts[0].scores[0];
+                for (const auto& ep : pts) {
+                    for (int p = 0; p < N_PLAYERS; ++p) {
+                        if (ep.scores[p] < dataMin) dataMin = ep.scores[p];
+                        if (ep.scores[p] > dataMax) dataMax = ep.scores[p];
+                    }
+                }
+                const double span = dataMax - dataMin;
+                const double pad = std::max(0.8, span * 0.12);
+                const double rawMin = dataMin - pad;
+                const double rawMax = (dataMax <= 0.0) ? std::min(0.0, dataMax + pad) : (dataMax + pad);
+
+                constexpr int candidateSteps[] = { 1, 2, 5, 10, 20 };
+                yStep = 20;
+                for (int st : candidateSteps) {
+                    const double lo = std::floor(rawMin / st) * st;
+                    const double hi = std::ceil(rawMax / st) * st;
+                    const int nDiv = static_cast<int>(Math::Round((hi - lo) / st));
+                    if (nDiv <= 7) {
+                        yStep = st;
+                        break;
+                    }
+                }
+                yMin = std::floor(rawMin / yStep) * yStep;
+                yMax = std::ceil(rawMax / yStep) * yStep;
+                if (dataMax <= 0.0 && yMax > 0.0) {
+                    yMax = 0.0;
+                }
+                if (yMax - yMin < static_cast<double>(yStep) * 2.0) {
+                    yMin = yMax - static_cast<double>(yStep) * 2.0;
                 }
             }
-            yMin = std::floor(yMin / 10.0) * 10.0;
-            if (yMin < -90.0) yMin = -90.0;
 
-            // 横グリッド線（10点刻み）
-            int yStep = (yMin <= -60.0) ? 20 : 10;
-            for (int yv = 0; yv >= static_cast<int>(yMin); yv -= yStep) {
+            // 横グリッド線
+            for (int yv = static_cast<int>(Math::Round(yMax)); yv >= static_cast<int>(Math::Round(yMin)); yv -= yStep) {
                 double ratio = (yMax - static_cast<double>(yv)) / (yMax - yMin);
                 double py = plotY + ratio * plotH;
                 Line(plotX, py, plotX + plotW, py).draw(1.0, Color(225, 225, 230));
