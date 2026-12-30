@@ -25,9 +25,9 @@ struct SearchConfig {
     uint64_t time_limit_ms = 3000;
     int max_playouts = 0;           // 0 = unlimited (use time_limit_ms)
     int num_threads = 0;            // 0 = auto (hardware_concurrency)
-    double c_puct = 1.05;
-    double fpu_reduction = 0.08;
-    float prior_temp = 2.0f;
+    double c_puct = 1.00;
+    double fpu_reduction = 0.09;
+    float prior_temp = 2.8f;
     bool use_smart_playout = true;
     int playout_horizon = 0;       // 0 or >=200 = full playout; e.g. 16 = truncated + Voronoi eval
     bool verbose = true;
@@ -62,8 +62,7 @@ struct alignas(64) SharedNode {
     float prior;
     std::atomic<uint32_t> visits;
     std::atomic<uint32_t> vloss;
-    std::atomic<int64_t> value_sum_parent;
-    std::atomic<int64_t> value_sum_self;
+    std::atomic<int64_t> value_sum[N_PLAYERS];
 
     SharedNode() = default;
 
@@ -78,8 +77,7 @@ struct alignas(64) SharedNode {
         prior = pr;
         visits.store(0, std::memory_order_relaxed);
         vloss.store(0, std::memory_order_relaxed);
-        value_sum_parent.store(0, std::memory_order_relaxed);
-        value_sum_self.store(0, std::memory_order_relaxed);
+        for (int k = 0; k < N_PLAYERS; ++k) value_sum[k].store(0, std::memory_order_relaxed);
     }
 };
 
@@ -121,23 +119,19 @@ struct SoloSolver {
         int n = fb.generate_legal_placements(player_id, buf, 512);
         if (n == 0) return;
 
-        const auto& tbl = blokus_fast::get_table();
-        uint32_t legal_piece_mask = 0;
-        for (int i = 0; i < n; ++i) {
-            legal_piece_mask |= (1u << tbl.placements[buf[i]].piece_id);
+        // Exact sound upper bound: cannot place more squares than currently non-forbidden empty cells
+        int avail_cells = 0;
+        const uint32_t* p_forb = fb.forbidden[player_id];
+        for (int r = 0; r < BOARD_SIZE; ++r) {
+            avail_cells += blokus_fast::popcount32((~p_forb[r]) & blokus_fast::ROW_MASK);
         }
-        int max_placeable = 0;
-        uint32_t pm = legal_piece_mask;
-        while (pm) {
-            int pid = blokus_fast::ctz32(pm);
-            pm &= pm - 1;
-            max_placeable += tbl.piece_size[pid];
-        }
-        if (fb.remaining_size[player_id] - max_placeable >= best_rem) return;
+        if (fb.remaining_size[player_id] - avail_cells >= best_rem) return;
 
+        blokus_fast::FastBoard::ScoreContext sctx;
+        fb.build_score_context(player_id, sctx);
         ScoredMove sm[512];
         for (int i = 0; i < n; ++i) {
-            sm[i] = {buf[i], fb.score_placement(player_id, buf[i])};
+            sm[i] = {buf[i], fb.score_placement_ctx(player_id, buf[i], sctx)};
         }
         std::sort(sm, sm + n, [](const ScoredMove& a, const ScoredMove& b) {
             return a.score > b.score;
@@ -149,6 +143,97 @@ struct SoloSolver {
             nxt.apply_placement(player_id, sm[i].pl_id);
             dfs(nxt, depth + 1, (depth == 0) ? sm[i].pl_id : first_mv);
             if (best_rem == 0 || nodes >= node_limit) return;
+        }
+    }
+};
+
+// Exact alpha-beta solver when exactly 2 players can still move and few pieces remain.
+// Falls back cleanly to MCTS if node_limit or deadline is reached (aborted = true).
+struct TwoPlayerSolver {
+    int me;
+    int opp;
+    int best_dead_score;
+    int nodes;
+    int node_limit;
+    uint64_t deadline_ms;
+    std::atomic<bool>* cancel_flag;
+    bool aborted;
+    uint16_t best_move;
+    int best_eval;
+
+    inline int eval_terminal(const blokus_fast::FastBoard& fb) const {
+        int my_sc = -static_cast<int>(fb.remaining_size[me]);
+        int opp_sc = -static_cast<int>(fb.remaining_size[opp]);
+        int other_best = (opp_sc > best_dead_score) ? opp_sc : best_dead_score;
+        int win_bonus = (my_sc > other_best) ? 1000 : ((my_sc == other_best) ? 0 : -1000);
+        return win_bonus + (my_sc - other_best) * 10 + my_sc;
+    }
+
+    int alphabeta(const blokus_fast::FastBoard& fb, int turn, int alpha, int beta, int depth, uint8_t passed_mask) {
+        nodes++;
+        if (nodes >= node_limit) { aborted = true; return 0; }
+        if ((nodes & 255) == 0) {
+            if ((cancel_flag && cancel_flag->load(std::memory_order_relaxed)) ||
+                (deadline_ms > 0 && tim() >= deadline_ms)) {
+                aborted = true;
+                return 0;
+            }
+        }
+
+        if (passed_mask == 3) return eval_terminal(fb);
+
+        int other = (turn == me) ? opp : me;
+        uint8_t my_bit = (turn == me) ? 1u : 2u;
+        if (passed_mask & my_bit) {
+            return alphabeta(fb, other, alpha, beta, depth + 1, passed_mask);
+        }
+
+        uint16_t buf[256];
+        int n = fb.generate_legal_placements(turn, buf, 256);
+        if (n == 0) {
+            uint8_t np = static_cast<uint8_t>(passed_mask | my_bit);
+            if (np == 3) return eval_terminal(fb);
+            return alphabeta(fb, other, alpha, beta, depth + 1, np);
+        }
+
+        // Order moves by ScoreContext descending for sharp alpha-beta cutoffs
+        blokus_fast::FastBoard::ScoreContext sctx;
+        fb.build_score_context(turn, sctx);
+        ScoredMove sm[256];
+        for (int i = 0; i < n; ++i) {
+            sm[i] = {buf[i], fb.score_placement_ctx(turn, buf[i], sctx)};
+        }
+        std::sort(sm, sm + n, [](const ScoredMove& a, const ScoredMove& b) {
+            return a.score > b.score;
+        });
+
+        if (turn == me) {
+            int val = -1000000;
+            for (int i = 0; i < n; ++i) {
+                blokus_fast::FastBoard nxt = fb;
+                nxt.apply_placement(turn, sm[i].pl_id);
+                int sc = alphabeta(nxt, other, alpha, beta, depth + 1, passed_mask);
+                if (aborted) return 0;
+                if (sc > val) {
+                    val = sc;
+                    if (depth == 0) best_move = sm[i].pl_id;
+                }
+                if (val > alpha) alpha = val;
+                if (alpha >= beta) break;
+            }
+            return val;
+        } else {
+            int val = 1000000;
+            for (int i = 0; i < n; ++i) {
+                blokus_fast::FastBoard nxt = fb;
+                nxt.apply_placement(turn, sm[i].pl_id);
+                int sc = alphabeta(nxt, other, alpha, beta, depth + 1, passed_mask);
+                if (aborted) return 0;
+                if (sc < val) val = sc;
+                if (val < beta) beta = val;
+                if (alpha >= beta) break;
+            }
+            return val;
         }
     }
 };
@@ -203,8 +288,8 @@ struct SharedTree {
         uint32_t n = arena[node_idx].num_children;
         double sv = std::sqrt(static_cast<double>(visits + 1));
         uint32_t k = (node_idx == 0)
-            ? (28u + static_cast<uint32_t>(6.0 * sv))
-            : (10u + static_cast<uint32_t>(3.2 * sv));
+            ? (12u + static_cast<uint32_t>(2.2 * sv))
+            : (4u + static_cast<uint32_t>(1.4 * sv));
         return (k < n) ? k : n;
     }
 
@@ -249,19 +334,27 @@ struct SharedTree {
             return true;
         }
 
-        // Score all legal moves and sort descending
-        std::vector<ScoredMove> scored(n_moves);
+        // Score all legal moves and partially sort top-K descending (stack buffer: zero heap contention)
+        int keep = std::min(n_moves, 48);
+        blokus_fast::FastBoard::ScoreContext sctx;
+        fb.build_score_context(player, sctx);
+        ScoredMove scored[2048];
         float max_s = -1e9f;
         for (int i = 0; i < n_moves; ++i) {
-            float s = fb.score_placement(player, move_buf[i]);
+            float s = fb.score_placement_ctx(player, move_buf[i], sctx);
             scored[i] = {move_buf[i], s};
             if (s > max_s) max_s = s;
         }
-        std::sort(scored.begin(), scored.end(), [](const ScoredMove& a, const ScoredMove& b) {
-            return a.score > b.score;
-        });
+        if (keep < n_moves) {
+            std::partial_sort(scored, scored + keep, scored + n_moves, [](const ScoredMove& a, const ScoredMove& b) {
+                return a.score > b.score;
+            });
+        } else {
+            std::sort(scored, scored + n_moves, [](const ScoredMove& a, const ScoredMove& b) {
+                return a.score > b.score;
+            });
+        }
 
-        int keep = std::min(n_moves, 80);
         uint32_t fc = next_free.fetch_add(static_cast<uint32_t>(keep), std::memory_order_relaxed);
         if (fc + static_cast<uint32_t>(keep) > capacity) {
             // Pool exhausted: leave as unexpanded leaf
@@ -271,7 +364,7 @@ struct SharedTree {
 
         float inv_temp = 1.0f / cfg.prior_temp;
         double sum_exp = 0.0;
-        float priors[80];
+        float priors[48];
         for (int i = 0; i < keep; ++i) {
             float p = std::exp((scored[i].score - max_s) * inv_temp);
             priors[i] = p;
@@ -309,8 +402,9 @@ struct SharedTree {
             uint32_t nvl = node.vloss.load(std::memory_order_relaxed);
             uint32_t eff_nv = nv + nvl;
             double sqrt_parent = std::sqrt(static_cast<double>(eff_nv) + 1.0);
+            double c_puct_eff = cfg.c_puct + 0.22 * std::log((static_cast<double>(eff_nv) + 500.0) / 500.0);
             double parent_q = (nv > 0)
-                ? (static_cast<double>(node.value_sum_self.load(std::memory_order_relaxed)) * INV_REWARD_SCALE / static_cast<double>(nv))
+                ? (static_cast<double>(node.value_sum[p].load(std::memory_order_relaxed)) * INV_REWARD_SCALE / static_cast<double>(nv))
                 : 0.25;
             double fpu = std::max(0.0, parent_q - cfg.fpu_reduction);
 
@@ -325,9 +419,9 @@ struct SharedTree {
                 uint32_t cvl = ch.vloss.load(std::memory_order_relaxed);
                 uint32_t eff_cv = cv + (cvl << 1);
                 double q = (eff_cv > 0)
-                    ? (static_cast<double>(ch.value_sum_parent.load(std::memory_order_relaxed)) * INV_REWARD_SCALE / static_cast<double>(eff_cv))
+                    ? (static_cast<double>(ch.value_sum[p].load(std::memory_order_relaxed)) * INV_REWARD_SCALE / static_cast<double>(eff_cv))
                     : fpu;
-                double u = cfg.c_puct * static_cast<double>(ch.prior) * sqrt_parent / (1.0 + static_cast<double>(eff_cv));
+                double u = c_puct_eff * static_cast<double>(ch.prior) * sqrt_parent / (1.0 + static_cast<double>(eff_cv));
                 double sc = q + u;
                 if (sc > best_score) {
                     best_score = sc;
@@ -383,17 +477,13 @@ struct SharedTree {
             if (reached_terminal) out_final_scores[p] = -static_cast<double>(fb.remaining_size[p]);
         }
 
-        // 4. Backpropagation (remove virtual loss + only 1-2 atomic value updates instead of 4!)
+        // 4. Backpropagation (remove virtual loss + add real visit/value)
         for (int i = 0; i < path_len; ++i) {
             SharedNode& nd = arena[path[i]];
-            if (i > 0) {
-                nd.vloss.fetch_sub(1, std::memory_order_relaxed);
-                uint8_t parent_p = arena[path[i - 1]].player_to_move;
-                nd.value_sum_parent.fetch_add(scaled[parent_p], std::memory_order_relaxed);
-            }
+            if (i > 0) nd.vloss.fetch_sub(1, std::memory_order_relaxed);
             nd.visits.fetch_add(1, std::memory_order_relaxed);
-            if (i == 0 || nd.expand_state.load(std::memory_order_relaxed) == 2) {
-                nd.value_sum_self.fetch_add(scaled[nd.player_to_move], std::memory_order_relaxed);
+            for (int p = 0; p < N_PLAYERS; ++p) {
+                nd.value_sum[p].fetch_add(scaled[p], std::memory_order_relaxed);
             }
         }
         return (path_len >= 2) ? static_cast<int>(path[1] - 1) : -1;
@@ -437,25 +527,26 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
         return {pl.pos, pl.mino_index, 1.0, 1};
     }
 
-    // Solo endgame exact branch-and-bound solver when only player_id can move
-    bool solo_endgame = true;
+    // Solo / 2-player exact endgame solvers when <= 2 players can still move
+    int alive_opps = 0;
+    int single_opp = -1;
     uint16_t tmp_buf[4];
     for (int k = 0; k < N_PLAYERS; ++k) {
         if (k != player_id) {
             if (root_fb.generate_legal_placements(k, tmp_buf, 1) > 0) {
-                solo_endgame = false;
-                break;
+                alive_opps++;
+                single_opp = k;
             }
         }
     }
-    if (solo_endgame && blokus_fast::popcount32(root_fb.usable_pieces[player_id]) <= 10) {
+    if (alive_opps == 0 && blokus_fast::popcount32(root_fb.usable_pieces[player_id]) <= 12) {
         SoloSolver solver;
         solver.player_id = player_id;
         solver.best_rem = root_fb.remaining_size[player_id];
         solver.best_first_move = root_buf[0];
         solver.nodes = 0;
-        solver.node_limit = 80000;
-        solver.deadline_ms = (cfg.time_limit_ms > 0) ? (start_time + std::min<uint64_t>(cfg.time_limit_ms, 500)) : 0;
+        solver.node_limit = 120000;
+        solver.deadline_ms = (cfg.time_limit_ms > 0) ? (start_time + std::min<uint64_t>(cfg.time_limit_ms, 600)) : 0;
         solver.cancel_flag = cfg.cancel_flag;
         solver.dfs(root_fb, 0, blokus_fast::PLACEMENT_PASS);
 
@@ -479,13 +570,67 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
         }
         const auto& pl = tbl.placements[solver.best_first_move];
         return {pl.pos, pl.mino_index, 1.0, solver.nodes};
+    } else if (alive_opps == 1 &&
+               (blokus_fast::popcount32(root_fb.usable_pieces[player_id]) +
+                blokus_fast::popcount32(root_fb.usable_pieces[single_opp])) <= 7) {
+        TwoPlayerSolver tp;
+        tp.me = player_id;
+        tp.opp = single_opp;
+        tp.best_dead_score = -1000;
+        for (int k = 0; k < N_PLAYERS; ++k) {
+            if (k != player_id && k != single_opp) {
+                int sc = -static_cast<int>(root_fb.remaining_size[k]);
+                if (sc > tp.best_dead_score) tp.best_dead_score = sc;
+            }
+        }
+        tp.nodes = 0;
+        tp.node_limit = 80000;
+        uint64_t tp_budget = (cfg.time_limit_ms > 0) ? std::min<uint64_t>(cfg.time_limit_ms / 4, 300) : 300;
+        if (tp_budget < 15) tp_budget = 15;
+        tp.deadline_ms = start_time + tp_budget;
+        tp.cancel_flag = cfg.cancel_flag;
+        tp.aborted = false;
+        tp.best_move = root_buf[0];
+        tp.best_eval = tp.alphabeta(root_fb, player_id, -1000000, 1000000, 0, 0);
+        if (!tp.aborted) {
+            double fsc[N_PLAYERS];
+            blokus_fast::FastRng erng((cfg.seed ? cfg.seed : start_time) ^ 0xabcdef123456ULL);
+            blokus_fast::FastBoard after_fb = root_fb;
+            after_fb.apply_placement(player_id, tp.best_move);
+            for (int p = 0; p < N_PLAYERS; ++p) fsc[p] = 0.0;
+            for (int k = 0; k < 16; ++k) {
+                blokus_fast::FastBoard sim = after_fb;
+                sim.smart_playout(single_opp, erng);
+                for (int p = 0; p < N_PLAYERS; ++p) fsc[p] -= static_cast<double>(sim.remaining_size[p]);
+            }
+            for (int p = 0; p < N_PLAYERS; ++p) {
+                fsc[p] /= 16.0;
+                if (cfg.live_expected_scores) cfg.live_expected_scores[p].store(fsc[p], std::memory_order_relaxed);
+            }
+            if (cfg.live_scores_valid) cfg.live_scores_valid->store(true, std::memory_order_relaxed);
+            if (cfg.progress_ratio) cfg.progress_ratio->store(1.0, std::memory_order_relaxed);
+            if (out_stats) {
+                *out_stats = SearchStats{};
+                out_stats->total_playouts = tp.nodes;
+                out_stats->total_nodes = tp.nodes;
+                out_stats->elapsed_ms = tim() - start_time;
+                out_stats->root_legal_moves = n_root;
+                out_stats->best_visits = tp.nodes;
+                out_stats->best_value = (tp.best_eval >= 500) ? 1.0 : ((tp.best_eval <= -500) ? 0.0 : 0.5);
+                for (int p = 0; p < N_PLAYERS; ++p) out_stats->expected_final_scores[p] = fsc[p];
+            }
+            const auto& pl = tbl.placements[tp.best_move];
+            return {pl.pos, pl.mino_index, (tp.best_eval >= 500) ? 1.0 : 0.5, tp.nodes};
+        }
     }
 
     // Pre-sort root moves and compute root priors
+    blokus_fast::FastBoard::ScoreContext root_sctx;
+    root_fb.build_score_context(player_id, root_sctx);
     std::vector<ScoredMove> root_scored(n_root);
     float max_s = -1e9f;
     for (int i = 0; i < n_root; ++i) {
-        float s = root_fb.score_placement(player_id, root_buf[i]);
+        float s = root_fb.score_placement_ctx(player_id, root_buf[i], root_sctx);
         root_scored[i] = {root_buf[i], s};
         if (s > max_s) max_s = s;
     }
@@ -599,20 +744,29 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
     int total_nodes = static_cast<int>(std::min<uint32_t>(tree.next_free.load(std::memory_order_relaxed), tree.capacity));
 
     int best_idx = 0;
-    uint32_t best_visits = tree.arena[1].visits.load(std::memory_order_relaxed);
-    double best_val = static_cast<double>(tree.arena[1].value_sum_parent.load(std::memory_order_relaxed)) * INV_REWARD_SCALE;
-    for (int i = 1; i < n_root; ++i) {
+    uint32_t max_visits = 0;
+    for (int i = 0; i < n_root; ++i) {
         uint32_t vi = tree.arena[1 + i].visits.load(std::memory_order_relaxed);
-        double vali = static_cast<double>(tree.arena[1 + i].value_sum_parent.load(std::memory_order_relaxed)) * INV_REWARD_SCALE;
-        if (vi > best_visits) {
+        if (vi > max_visits) {
+            max_visits = vi;
             best_idx = i;
-            best_visits = vi;
-            best_val = vali;
-        } else if (vi == best_visits && vi > 0 && vali > best_val) {
-            best_idx = i;
-            best_val = vali;
         }
     }
+    // Lower-confidence-bound root selection among well-explored moves (prevents picking an over-prioritized move with lower win rate)
+    uint32_t min_v_thresh = std::max<uint32_t>(12u, max_visits / 4u);
+    double best_lcb = -1e18;
+    for (int i = 0; i < n_root; ++i) {
+        uint32_t vi = tree.arena[1 + i].visits.load(std::memory_order_relaxed);
+        if (vi < min_v_thresh) continue;
+        double qi = static_cast<double>(tree.arena[1 + i].value_sum[player_id].load(std::memory_order_relaxed)) * INV_REWARD_SCALE / static_cast<double>(vi);
+        double lcb = qi - 0.14 / std::sqrt(static_cast<double>(vi));
+        if (lcb > best_lcb) {
+            best_lcb = lcb;
+            best_idx = i;
+        }
+    }
+    uint32_t best_visits = tree.arena[1 + best_idx].visits.load(std::memory_order_relaxed);
+    double best_val = static_cast<double>(tree.arena[1 + best_idx].value_sum[player_id].load(std::memory_order_relaxed)) * INV_REWARD_SCALE;
 
     uint64_t elapsed = tim() - start_time;
     const auto& best_pl = tbl.placements[root_scored[best_idx].pl_id];

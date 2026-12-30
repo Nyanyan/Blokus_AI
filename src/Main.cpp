@@ -337,8 +337,10 @@ void Main() {
     bool game_over = false;
     int consecutive_passes = 0;
     int ply_count = 0;
-    std::vector<UndoState> undo_stack;
+    std::vector<UndoState> history;
+    size_t history_idx = 0;
     std::vector<EvalPoint> eval_history;
+    history.push_back({ board, current_player, consecutive_passes, game_over, ply_count, 0 });
 
     // UI状態
     int selected_mino_index = -1;
@@ -387,14 +389,71 @@ void Main() {
     };
 
     auto record_eval_point = [&](int ply, const double scores[N_PLAYERS]) {
-        if (!eval_history.empty() && eval_history.back().ply == ply) {
-            for (int p = 0; p < N_PLAYERS; ++p) eval_history.back().scores[p] = scores[p];
-        } else {
-            EvalPoint ep;
-            ep.ply = ply;
-            for (int p = 0; p < N_PLAYERS; ++p) ep.scores[p] = scores[p];
-            eval_history.push_back(ep);
+        for (auto& ep : eval_history) {
+            if (ep.ply == ply) {
+                for (int p = 0; p < N_PLAYERS; ++p) ep.scores[p] = scores[p];
+                return;
+            }
         }
+        EvalPoint ep;
+        ep.ply = ply;
+        for (int p = 0; p < N_PLAYERS; ++p) ep.scores[p] = scores[p];
+        eval_history.push_back(ep);
+        std::sort(eval_history.begin(), eval_history.end(), [](const EvalPoint& a, const EvalPoint& b) {
+            return a.ply < b.ply;
+        });
+    };
+
+    auto stop_all_thinking = [&]() {
+        stop_bg_eval();
+        bg_eval_started_ply = -1;
+        ai_cancel.store(true, std::memory_order_relaxed);
+        if (ai_thread.joinable()) {
+            ai_thread.join();
+        }
+        ai_cancel.store(false, std::memory_order_relaxed);
+        ai_thinking.store(false);
+        ai_move_ready.store(false);
+        ai_progress.store(0.0, std::memory_order_relaxed);
+    };
+
+    auto truncate_future_from_current = [&]() {
+        if (history_idx + 1 < history.size()) {
+            history.resize(history_idx + 1);
+            while (!eval_history.empty() && eval_history.back().ply > ply_count) {
+                eval_history.pop_back();
+            }
+        }
+    };
+
+    auto jump_to_history = [&](size_t target_idx) {
+        if (target_idx >= history.size()) return;
+        stop_all_thinking();
+        history_idx = target_idx;
+        const UndoState& st = history[history_idx];
+        board = st.board;
+        current_player = st.current_player;
+        consecutive_passes = st.consecutive_passes;
+        game_over = st.game_over;
+        ply_count = st.ply_count;
+
+        bool found_eval = false;
+        for (const auto& ep : eval_history) {
+            if (ep.ply == ply_count) {
+                for (int p = 0; p < N_PLAYERS; ++p) {
+                    ai_live_scores[p].store(ep.scores[p], std::memory_order_relaxed);
+                }
+                ai_live_scores_valid.store(true, std::memory_order_relaxed);
+                found_eval = true;
+                break;
+            }
+        }
+        if (!found_eval) {
+            ai_live_scores_valid.store(false, std::memory_order_relaxed);
+        }
+        selected_mino_index = -1;
+        selected_unique_mino_idx = -1;
+        open_color_picker_player = -1;
     };
     
     // 盤面入出力用のUI状態
@@ -421,7 +480,7 @@ void Main() {
                 ai_thread.join();
             }
             if (!game_over && ready_player == current_player) {
-                undo_stack.push_back({ board, current_player, consecutive_passes, game_over, ply_count, eval_history.size() });
+                truncate_future_from_current();
                 if (ready_move.mino_index == MINO_IDX_PASS) {
                     board.history[current_player].push_back(ready_move);
                     consecutive_passes++;
@@ -442,6 +501,8 @@ void Main() {
                     for (int p = 0; p < N_PLAYERS; ++p) fsc[p] = static_cast<double>(board.calculate_score(p));
                     record_eval_point(ply_count, fsc);
                 }
+                history.push_back({ board, current_player, consecutive_passes, game_over, ply_count, eval_history.size() });
+                history_idx = history.size() - 1;
             }
         }
 
@@ -463,8 +524,10 @@ void Main() {
             }
         }
 
+        const bool viewing_past = (history_idx + 1 < history.size());
+
         // 人間手番時はバックグラウンドで局面評価を1回実行（グラフ・予想最終スコア更新用）
-        if (!game_over && !is_ai[current_player] && !ai_thinking.load() && !ai_move_ready.load()) {
+        if (!game_over && !viewing_past && !is_ai[current_player] && !ai_thinking.load() && !ai_move_ready.load()) {
             if (!bg_eval_running.load() && bg_eval_started_ply != ply_count) {
                 if (bg_eval_thread.joinable()) {
                     bg_eval_thread.join();
@@ -503,8 +566,8 @@ void Main() {
             }
         }
 
-        // AIの手番処理
-        if (!game_over && is_ai[current_player] && !ai_thinking.load() && !ai_move_ready.load()) {
+        // AIの手番処理（過去局面の閲覧中は自動着手しない）
+        if (!game_over && !viewing_past && is_ai[current_player] && !ai_thinking.load() && !ai_move_ready.load()) {
             // バックグラウンド評価が動いていれば先に停止
             stop_bg_eval();
             bg_eval_started_ply = -1;
@@ -595,12 +658,12 @@ void Main() {
                 clicked_ui_this_frame = true;
                 stop_bg_eval();
                 bg_eval_started_ply = -1;
+                truncate_future_from_current();
                 if (ai_live_scores_valid.load(std::memory_order_relaxed)) {
                     double lsc[N_PLAYERS];
                     for (int p = 0; p < N_PLAYERS; ++p) lsc[p] = ai_live_scores[p].load(std::memory_order_relaxed);
                     record_eval_point(ply_count, lsc);
                 }
-                undo_stack.push_back({ board, current_player, consecutive_passes, game_over, ply_count, eval_history.size() });
                 Move pass_move = {-1, MINO_IDX_PASS, 0.0, 0};
                 board.history[current_player].push_back(pass_move);
                 consecutive_passes++;
@@ -612,6 +675,8 @@ void Main() {
                     for (int p = 0; p < N_PLAYERS; ++p) fsc[p] = static_cast<double>(board.calculate_score(p));
                     record_eval_point(ply_count, fsc);
                 }
+                history.push_back({ board, current_player, consecutive_passes, game_over, ply_count, eval_history.size() });
+                history_idx = history.size() - 1;
                 selected_mino_index = -1;
                 selected_unique_mino_idx = -1;
             }
@@ -622,56 +687,59 @@ void Main() {
             show_io_panel = !show_io_panel;
         }
 
-        // 待ったボタン（人間手番がある場合は直前の人間手番まで戻す）
-        if (SimpleGUI::Button(U"待った", Vec2(630, 45), 100, !undo_stack.empty())) {
-            // バックグラウンド評価・AI思考中なら中断して待機
-            stop_bg_eval();
-            bg_eval_started_ply = -1;
-            ai_cancel.store(true, std::memory_order_relaxed);
-            if (ai_thread.joinable()) {
-                ai_thread.join();
-            }
-            ai_cancel.store(false, std::memory_order_relaxed);
-            ai_thinking.store(false);
-            ai_move_ready.store(false);
-            ai_progress.store(0.0, std::memory_order_relaxed);
-            ai_live_scores_valid.store(false, std::memory_order_relaxed);
-
-            // 履歴に人間手番が含まれているか確認
-            bool has_human_in_stack = false;
-            for (const auto& st : undo_stack) {
-                if (!is_ai[st.current_player]) {
-                    has_human_in_stack = true;
+        // 待ったボタン（人間手番がある場合は直前の人間手番まで戻し、以降の履歴を削除）
+        if (SimpleGUI::Button(U"待った", Vec2(630, 45), 100, history_idx > 0)) {
+            clicked_ui_this_frame = true;
+            size_t target_idx = history_idx - 1;
+            bool has_human_before = false;
+            for (size_t i = 0; i < history_idx; ++i) {
+                if (!is_ai[history[i].current_player]) {
+                    has_human_before = true;
                     break;
                 }
             }
+            if (has_human_before) {
+                while (target_idx > 0 && is_ai[history[target_idx].current_player]) {
+                    target_idx--;
+                }
+            }
+            jump_to_history(target_idx);
+            truncate_future_from_current();
+        }
 
-            UndoState restored = undo_stack.back();
-            undo_stack.pop_back();
-            if (has_human_in_stack) {
-                while (is_ai[restored.current_player] && !undo_stack.empty()) {
-                    restored = undo_stack.back();
-                    undo_stack.pop_back();
+        // 盤面履歴移動ボタン・キーボード矢印キー（盤面下に配置）
+        {
+            const bool can_back = (history_idx > 0);
+            const bool can_fwd = (history_idx + 1 < history.size());
+            if (SimpleGUI::Button(U"|<", Vec2(200, 768), 52, can_back)) {
+                clicked_ui_this_frame = true;
+                jump_to_history(0);
+            }
+            if (SimpleGUI::Button(U"◀", Vec2(260, 768), 64, can_back)) {
+                clicked_ui_this_frame = true;
+                jump_to_history(history_idx - 1);
+            }
+            smallFont(U"{} / {} 手"_fmt(history_idx, history.size() - 1)).drawAt(400, 786, Color(50, 50, 50));
+            if (SimpleGUI::Button(U"▶", Vec2(476, 768), 64, can_fwd)) {
+                clicked_ui_this_frame = true;
+                jump_to_history(history_idx + 1);
+            }
+            if (SimpleGUI::Button(U">|", Vec2(548, 768), 52, can_fwd)) {
+                clicked_ui_this_frame = true;
+                jump_to_history(history.size() - 1);
+            }
+
+            if (!show_io_panel) {
+                if (KeyLeft.down() && history_idx > 0) {
+                    jump_to_history(history_idx - 1);
+                } else if (KeyRight.down() && history_idx + 1 < history.size()) {
+                    jump_to_history(history_idx + 1);
+                } else if (KeyHome.down() && history_idx > 0) {
+                    jump_to_history(0);
+                } else if (KeyEnd.down() && history_idx + 1 < history.size()) {
+                    jump_to_history(history.size() - 1);
                 }
             }
-            clicked_ui_this_frame = true;
-            board = restored.board;
-            current_player = restored.current_player;
-            consecutive_passes = restored.consecutive_passes;
-            game_over = restored.game_over;
-            ply_count = restored.ply_count;
-            if (eval_history.size() > restored.eval_history_size) {
-                eval_history.resize(restored.eval_history_size);
-            }
-            if (!eval_history.empty()) {
-                for (int p = 0; p < N_PLAYERS; ++p) {
-                    ai_live_scores[p].store(eval_history.back().scores[p], std::memory_order_relaxed);
-                }
-                ai_live_scores_valid.store(true, std::memory_order_relaxed);
-            }
-            selected_mino_index = -1;
-            selected_unique_mino_idx = -1;
-            open_color_picker_player = -1;
         }
 
         // グリッドの枠を描画
@@ -887,17 +955,19 @@ void Main() {
                 if (can_place) {
                     stop_bg_eval();
                     bg_eval_started_ply = -1;
+                    truncate_future_from_current();
                     if (ai_live_scores_valid.load(std::memory_order_relaxed)) {
                         double lsc[N_PLAYERS];
                         for (int p = 0; p < N_PLAYERS; ++p) lsc[p] = ai_live_scores[p].load(std::memory_order_relaxed);
                         record_eval_point(ply_count, lsc);
                     }
-                    undo_stack.push_back({ board, current_player, consecutive_passes, game_over, ply_count, eval_history.size() });
                     Move move = {bit_pos, selected_mino_index, 0.0, 0};
                     board.put_mino(current_player, move);
                     consecutive_passes = 0;
                     ply_count++;
                     current_player = (current_player + 1) % N_PLAYERS;
+                    history.push_back({ board, current_player, consecutive_passes, game_over, ply_count, eval_history.size() });
+                    history_idx = history.size() - 1;
                     selected_mino_index = -1;
                     selected_unique_mino_idx = -1;
                 }
@@ -934,11 +1004,13 @@ void Main() {
                     ai_cancel.store(false, std::memory_order_relaxed);
                     ai_progress.store(0.0, std::memory_order_relaxed);
                     ai_live_scores_valid.store(false, std::memory_order_relaxed);
-                    undo_stack.clear();
                     eval_history.clear();
                     ply_count = 0;
                     consecutive_passes = 0;
                     game_over = false;
+                    history.clear();
+                    history.push_back({ board, current_player, consecutive_passes, game_over, ply_count, 0 });
+                    history_idx = 0;
                     ai_thinking.store(false);
                     ai_move_ready.store(false);
                     selected_mino_index = -1;
@@ -1026,6 +1098,13 @@ void Main() {
                     tinyFont(U"{}手"_fmt(xv)).draw(Arg::topCenter(px, plotY + plotH + 2), Color(90, 90, 90));
                 }
 
+                // 過去局面閲覧時は現在の手数位置に縦カーソル線を表示
+                if (viewing_past && ply_count >= minPly && ply_count <= maxPly) {
+                    double curXr = static_cast<double>(ply_count - minPly) / static_cast<double>(std::max(1, maxPly - minPly));
+                    double curPx = plotX + curXr * plotW;
+                    Line(curPx, plotY, curPx, plotY + plotH).draw(2.0, Color(60, 60, 80, 180));
+                }
+
                 // 各プレイヤーの折れ線を描画
                 for (int p = 0; p < N_PLAYERS; ++p) {
                     for (size_t i = 0; i < pts.size(); ++i) {
@@ -1097,23 +1176,6 @@ void Main() {
                     open_color_picker_player = -1;
                 }
             }
-        }
-
-        // ゲーム終了時の表示
-        if (game_over) {
-            // 最終スコアを計算して勝者を決定
-            int best_score = board.calculate_score(0);
-            int winner = 0;
-            for (int i = 1; i < N_PLAYERS; ++i) {
-                int score = board.calculate_score(i);
-                if (score > best_score) {
-                    best_score = score;
-                    winner = i;
-                }
-            }
-            
-            String winnerText = U"勝者: プレイヤー {} (スコア: {})"_fmt(winner, best_score);
-            font(winnerText).drawAt(800, 450, PlayerColors[winner]);
         }
     }
     
