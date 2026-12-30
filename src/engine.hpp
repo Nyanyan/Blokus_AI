@@ -42,6 +42,7 @@ struct SearchConfig {
     std::atomic<bool>* cancel_flag = nullptr;
     std::atomic<double>* live_expected_scores = nullptr; // array of N_PLAYERS doubles
     std::atomic<bool>* live_scores_valid = nullptr;
+    std::atomic<int64_t>* live_best_move_packed = nullptr; // (int64_t(pos) << 32) | uint32_t(mino_index); -1 = none
 };
 
 struct SearchStats {
@@ -832,8 +833,15 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
             out_stats->elapsed_ms = tim() - start_time;
             for (int p = 0; p < N_PLAYERS; ++p) out_stats->expected_final_scores[p] = est_scores[p];
         }
-        if (n_root == 0) return {-1, MINO_IDX_PASS, 0.0, 0};
+        if (n_root == 0) {
+            if (cfg.live_best_move_packed) cfg.live_best_move_packed->store(-1, std::memory_order_relaxed);
+            return {-1, MINO_IDX_PASS, 0.0, 0};
+        }
         const auto& pl = tbl.placements[root_buf[0]];
+        if (cfg.live_best_move_packed) {
+            int64_t packed = (static_cast<int64_t>(pl.pos) << 32) | static_cast<uint32_t>(pl.mino_index);
+            cfg.live_best_move_packed->store(packed, std::memory_order_relaxed);
+        }
         return {pl.pos, pl.mino_index, 1.0, 1};
     }
 
@@ -879,6 +887,10 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
             for (int p = 0; p < N_PLAYERS; ++p) out_stats->expected_final_scores[p] = fsc[p];
         }
         const auto& pl = tbl.placements[solver.best_first_move];
+        if (cfg.live_best_move_packed && !(cfg.cancel_flag && cfg.cancel_flag->load(std::memory_order_relaxed))) {
+            int64_t packed = (static_cast<int64_t>(pl.pos) << 32) | static_cast<uint32_t>(pl.mino_index);
+            cfg.live_best_move_packed->store(packed, std::memory_order_relaxed);
+        }
         return {pl.pos, pl.mino_index, 1.0, solver.nodes};
     } else if (alive_opps == 1 && n_root <= 40) {
         uint16_t opp_buf[44];
@@ -933,6 +945,10 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
                     for (int p = 0; p < N_PLAYERS; ++p) out_stats->expected_final_scores[p] = fsc[p];
                 }
                 const auto& pl = tbl.placements[tp.best_move];
+                if (cfg.live_best_move_packed && !(cfg.cancel_flag && cfg.cancel_flag->load(std::memory_order_relaxed))) {
+                    int64_t packed = (static_cast<int64_t>(pl.pos) << 32) | static_cast<uint32_t>(pl.mino_index);
+                    cfg.live_best_move_packed->store(packed, std::memory_order_relaxed);
+                }
                 return {pl.pos, pl.mino_index, (tp.best_eval >= 500) ? 1.0 : 0.5, tp.nodes};
             }
         }
@@ -998,15 +1014,20 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
             if (per_thread_limit > 0 && playouts >= per_thread_limit) break;
             if ((playouts & 15) == 0) {
                 if (cfg.cancel_flag && cfg.cancel_flag->load(std::memory_order_relaxed)) break;
-                if (tid == 0 && cfg.live_expected_scores && playouts > 0 && (playouts & 63) == 0) {
+                if (tid == 0 && (cfg.live_expected_scores || cfg.live_best_move_packed) && playouts > 0 && (playouts & 63) == 0) {
                     int best_ci = 0;
                     uint32_t best_v = tree.arena[1].visits.load(std::memory_order_relaxed);
                     for (int i = 1; i < n_root; ++i) {
                         uint32_t vi = tree.arena[1 + i].visits.load(std::memory_order_relaxed);
                         if (vi > best_v) { best_v = vi; best_ci = i; }
                     }
+                    if (cfg.live_best_move_packed && best_v > 0) {
+                        const auto& pl = blokus_fast::get_table().placements[tree.arena[1 + best_ci].move_id];
+                        int64_t packed = (static_cast<int64_t>(pl.pos) << 32) | static_cast<uint32_t>(pl.mino_index);
+                        cfg.live_best_move_packed->store(packed, std::memory_order_relaxed);
+                    }
                     uint32_t lv = local_visits[best_ci];
-                    if (lv > 0) {
+                    if (cfg.live_expected_scores && lv > 0) {
                         for (int p = 0; p < N_PLAYERS; ++p) {
                             cfg.live_expected_scores[p].store(local_scores[best_ci][p] / static_cast<double>(lv), std::memory_order_relaxed);
                         }
@@ -1117,6 +1138,11 @@ inline Move search_best_move(const Board& board, int player_id, const SearchConf
                   << " legal=" << n_root
                   << " nodes=" << total_nodes
                   << " elapsed=" << elapsed << " ms (" << static_cast<int>(pps) << " playouts/s, " << n_threads << "T)\n";
+    }
+
+    if (cfg.live_best_move_packed && !(cfg.cancel_flag && cfg.cancel_flag->load(std::memory_order_relaxed))) {
+        int64_t packed = (static_cast<int64_t>(best_pl.pos) << 32) | static_cast<uint32_t>(best_pl.mino_index);
+        cfg.live_best_move_packed->store(packed, std::memory_order_relaxed);
     }
 
     if (cfg.progress_ratio) cfg.progress_ratio->store(1.0, std::memory_order_relaxed);

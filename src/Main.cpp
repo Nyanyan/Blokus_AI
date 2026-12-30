@@ -443,6 +443,8 @@ void Main() {
     std::atomic<double> ai_live_scores[N_PLAYERS];
     for (int i = 0; i < N_PLAYERS; ++i) ai_live_scores[i].store(0.0, std::memory_order_relaxed);
     std::atomic<bool> ai_live_scores_valid(false);
+    std::atomic<int64_t> ai_live_best_move_packed(-1);
+    bool show_human_best_move = false;
     double max_think_sec = 3.0; // デフォルト最大思考時間: 3.0秒 (3000ミリ秒)
     int player_color_idx[N_PLAYERS] = { 0, 1, 2, 3 };
     int open_color_picker_player = -1;
@@ -469,6 +471,7 @@ void Main() {
         bg_eval_running.store(false, std::memory_order_relaxed);
         bg_eval_done.store(false, std::memory_order_relaxed);
         bg_eval_cancel.store(false, std::memory_order_relaxed);
+        ai_live_best_move_packed.store(-1, std::memory_order_relaxed);
     };
 
     auto record_eval_point = [&](int ply, const double scores[N_PLAYERS]) {
@@ -498,6 +501,7 @@ void Main() {
         ai_thinking.store(false);
         ai_move_ready.store(false);
         ai_progress.store(0.0, std::memory_order_relaxed);
+        ai_live_best_move_packed.store(-1, std::memory_order_relaxed);
     };
 
     auto truncate_future_from_current = [&]() {
@@ -628,6 +632,7 @@ void Main() {
                 bg_eval_running.store(true);
                 bg_eval_cancel.store(false, std::memory_order_relaxed);
                 bg_eval_done.store(false, std::memory_order_relaxed);
+                ai_live_best_move_packed.store(-1, std::memory_order_relaxed);
                 bg_eval_started_ply = ply_count;
 
                 Board board_copy = board;
@@ -646,6 +651,7 @@ void Main() {
                     cfg.cancel_flag = &bg_eval_cancel;
                     cfg.live_expected_scores = ai_live_scores;
                     cfg.live_scores_valid = &ai_live_scores_valid;
+                    cfg.live_best_move_packed = &ai_live_best_move_packed;
                     blokus_engine::SearchStats st;
                     blokus_engine::search_best_move(board_copy, player_copy, cfg, &st);
                     if (!bg_eval_cancel.load(std::memory_order_relaxed)) {
@@ -674,6 +680,7 @@ void Main() {
             ai_thinking.store(true);
             ai_progress.store(0.0, std::memory_order_relaxed);
             ai_cancel.store(false, std::memory_order_relaxed);
+            ai_live_best_move_packed.store(-1, std::memory_order_relaxed);
 
             // 盤面のコピーを作成して別スレッドで実行
             Board board_copy = board;
@@ -690,6 +697,7 @@ void Main() {
                 cfg.cancel_flag = &ai_cancel;
                 cfg.live_expected_scores = ai_live_scores;
                 cfg.live_scores_valid = &ai_live_scores_valid;
+                cfg.live_best_move_packed = &ai_live_best_move_packed;
                 Move move = blokus_engine::search_best_move(board_copy, player_copy, cfg);
                 {
                     std::lock_guard<std::mutex> lock(ai_mutex);
@@ -699,6 +707,7 @@ void Main() {
                         ai_move_ready.store(true);
                     }
                 }
+                ai_live_best_move_packed.store(-1, std::memory_order_relaxed);
                 ai_thinking.store(false);
             });
         }
@@ -831,6 +840,11 @@ void Main() {
             truncate_future_from_current();
         }
 
+        // 人間手番時の最善手ヒント表示オプション
+        if (SimpleGUI::CheckBox(show_human_best_move, U"最善手ヒント表示", Vec2(520, 95), 210)) {
+            clicked_ui_this_frame = true;
+        }
+
         // 盤面履歴移動ボタン・キーボード矢印キー（盤面下に配置）
         {
             const bool can_back = (history_idx > 0);
@@ -900,6 +914,22 @@ void Main() {
                 if (it->mino_index >= 0 && it->mino_index < static_cast<int>(all_minos.size()) && it->pos >= 0) {
                     DrawMinoOutlineOnGrid(all_minos[it->mino_index], it->pos, gridX, gridY, cellSize);
                     break;
+                }
+            }
+        }
+
+        // AI思考中または人間手番オプションON時、現時点での最善手を盤面にうっすら表示
+        {
+            const bool show_ai_hint = is_ai[current_player] && ai_thinking.load();
+            const bool show_human_hint = !is_ai[current_player] && show_human_best_move && !ai_thinking.load();
+            if (!game_over && !viewing_past && (show_ai_hint || show_human_hint)) {
+                int64_t packed = ai_live_best_move_packed.load(std::memory_order_relaxed);
+                if (packed >= 0) {
+                    int best_pos = static_cast<int>(packed >> 32);
+                    int best_mino_idx = static_cast<int>(static_cast<uint32_t>(packed & 0xFFFFFFFFLL));
+                    if (best_pos >= 0 && best_mino_idx >= 0 && best_mino_idx < static_cast<int>(all_minos.size())) {
+                        DrawMinoOnGrid(all_minos[best_mino_idx], best_pos, PlayerColors[current_player], gridX, gridY, cellSize, 0.32);
+                    }
                 }
             }
         }
@@ -1179,6 +1209,7 @@ void Main() {
                     ai_cancel.store(false, std::memory_order_relaxed);
                     ai_progress.store(0.0, std::memory_order_relaxed);
                     ai_live_scores_valid.store(false, std::memory_order_relaxed);
+                    ai_live_best_move_packed.store(-1, std::memory_order_relaxed);
                     eval_history.clear();
                     ply_count = 0;
                     consecutive_passes = 0;
