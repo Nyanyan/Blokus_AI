@@ -57,9 +57,21 @@ struct alignas(64) Evaluator {
 
     bool load_default() {
         if (loaded) return true;
+#if defined(_MSC_VER)
+        {
+            char* env_p = nullptr;
+            size_t env_len = 0;
+            if (_dupenv_s(&env_p, &env_len, "BLOKUS_NNUE_PATH") == 0 && env_p != nullptr) {
+                bool ok = (env_p[0] != '\0') && load_from_file(env_p);
+                std::free(env_p);
+                if (ok) return true;
+            }
+        }
+#else
         if (const char* env_p = std::getenv("BLOKUS_NNUE_PATH")) {
             if (env_p[0] && load_from_file(env_p)) return true;
         }
+#endif
         const char* candidates[] = {
             "blokus_nnue.bin",
             "model/blokus_nnue.bin",
