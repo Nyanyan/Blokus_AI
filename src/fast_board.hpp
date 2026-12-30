@@ -358,6 +358,113 @@ struct FastBoard {
         move_count[player_id]++;
     }
 
+    // Extract corners that have at least one orthogonally adjacent non-forbidden cell (size >= 2 can expand)
+    inline void compute_steppable_corners(int p, uint32_t out_step[BOARD_SIZE]) const {
+        const uint32_t* pf = forbidden[p];
+        const uint32_t* pc = corners[p];
+        for (int r = 0; r < BOARD_SIZE; ++r) {
+            uint32_t cm = pc[r];
+            if (!cm) { out_step[r] = 0u; continue; }
+            uint32_t open_r = (~pf[r]) & ROW_MASK;
+            uint32_t has_step = ((open_r << 1) & ROW_MASK) | (open_r >> 1);
+            if (r > 0) has_step |= (~pf[r - 1]) & ROW_MASK;
+            if (r + 1 < BOARD_SIZE) has_step |= (~pf[r + 1]) & ROW_MASK;
+            out_step[r] = cm & has_step;
+        }
+    }
+
+    // Permanently absorb 1-cell isolated corners into forbidden when monomino is unavailable
+    inline void absorb_isolated_corners(int p) {
+        uint32_t* pf = forbidden[p];
+        uint32_t* pc = corners[p];
+        for (int r = 0; r < BOARD_SIZE; ++r) {
+            uint32_t cm = pc[r];
+            if (!cm) continue;
+            uint32_t open_r = (~pf[r]) & ROW_MASK;
+            uint32_t has_step = ((open_r << 1) & ROW_MASK) | (open_r >> 1);
+            if (r > 0) has_step |= (~pf[r - 1]) & ROW_MASK;
+            if (r + 1 < BOARD_SIZE) has_step |= (~pf[r + 1]) & ROW_MASK;
+            uint32_t dead_c = cm & ~has_step;
+            if (dead_c) {
+                pf[r] |= dead_c;
+                pc[r] &= ~dead_c;
+            }
+        }
+    }
+
+    // Exact monotonic dead-corner absorption: if a corner has 0 legal placements now,
+    // it can never be covered by any future placement of player p; move it into forbidden[p].
+    // Returns true if player p still has at least one legal placement.
+    bool prune_dead_corners(int p) {
+        const auto& tbl = get_table();
+        uint32_t umask = usable_pieces[p];
+        if (umask == 0) {
+            for (int r = 0; r < BOARD_SIZE; ++r) corners[p][r] = 0u;
+            return false;
+        }
+        uint32_t mono_bit = (1u << tbl.piece_order_by_size[20]);
+        if (umask & mono_bit) {
+            for (int r = 0; r < BOARD_SIZE; ++r) {
+                if (corners[p][r]) return true;
+            }
+            return false;
+        }
+
+        absorb_isolated_corners(p);
+
+        uint32_t* pf = forbidden[p];
+        uint32_t* pc = corners[p];
+        bool any_alive = false;
+        for (int r = 0; r < BOARD_SIZE; ++r) {
+            uint32_t cm = pc[r];
+            while (cm) {
+                int c = ctz32(cm);
+                cm &= cm - 1;
+                int cell = r * BOARD_SIZE + c;
+                const uint32_t* offsets = tbl.cell_piece_offset[cell];
+                bool cell_ok = false;
+                uint32_t pm = umask;
+                while (pm && !cell_ok) {
+                    int pid = ctz32(pm);
+                    pm &= pm - 1;
+                    uint32_t beg = offsets[pid];
+                    uint32_t end = offsets[pid + 1];
+                    for (uint32_t idx = beg; idx < end; ++idx) {
+                        const Placement& pl = tbl.placements[tbl.cell_piece_list[idx]];
+                        bool ok = true;
+                        for (int i = 0; i < pl.h; ++i) {
+                            if ((pl.fil[i] & pf[pl.r0 + i]) != 0) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            cell_ok = true;
+                            break;
+                        }
+                    }
+                }
+                if (cell_ok) {
+                    any_alive = true;
+                } else {
+                    pf[r] |= (1u << c);
+                    pc[r] &= ~(1u << c);
+                }
+            }
+        }
+        return any_alive;
+    }
+
+    void prune_all_dead_corners(uint8_t& dead_mask) {
+        for (int p = 0; p < N_PLAYERS; ++p) {
+            if (!(dead_mask & (1u << p))) {
+                if (!prune_dead_corners(p)) {
+                    dead_mask |= static_cast<uint8_t>(1u << p);
+                }
+            }
+        }
+    }
+
     int generate_legal_placements(int player_id, uint16_t* out_buf, int max_out = 4096) const {
         const auto& tbl = get_table();
         uint32_t umask = usable_pieces[player_id];
@@ -414,34 +521,58 @@ struct FastBoard {
         uint32_t opp_forb_empty[3][BOARD_SIZE];
     };
 
-    inline void build_score_context(int player_id, ScoreContext& ctx) const {
+    inline void build_score_context(int player_id, ScoreContext& ctx, uint8_t dead_mask = 0) const {
+        const auto& tbl = get_table();
+        const uint32_t mono_bit = (1u << tbl.piece_order_by_size[20]);
         ctx.mc = move_count[player_id];
         ctx.center_w = (ctx.mc < 7) ? (0.55f * (1.0f - 0.11f * ctx.mc)) : 0.06f;
 
+        uint32_t own_step[BOARD_SIZE];
+        const bool own_only_mono = (usable_pieces[player_id] == mono_bit);
+        if (!own_only_mono) compute_steppable_corners(player_id, own_step);
+
         int own_cnr_cnt = 0;
         for (int r = 0; r < BOARD_SIZE; ++r) {
-            own_cnr_cnt += popcount32(corners[player_id][r]);
+            own_cnr_cnt += popcount32(own_only_mono ? corners[player_id][r] : own_step[r]);
+            ctx.free_row[r] = (~occupied[r]) & ROW_MASK;
         }
         ctx.own_cnr_mult = 1.0f + 2.30f / static_cast<float>(own_cnr_cnt + 2);
 
         int min_opp_rem = 100;
         for (int k = 0; k < N_PLAYERS; ++k) {
-            if (k != player_id && remaining_size[k] < min_opp_rem) min_opp_rem = remaining_size[k];
+            if (k != player_id && !(dead_mask & (1u << k)) && remaining_size[k] < min_opp_rem) {
+                min_opp_rem = remaining_size[k];
+            }
         }
         int oi = 0;
         for (int k = 0; k < N_PLAYERS; ++k) {
             if (k == player_id) continue;
+            if (dead_mask & (1u << k)) {
+                for (int r = 0; r < BOARD_SIZE; ++r) {
+                    ctx.opp_cnr[oi][r] = 0u;
+                    ctx.opp_forb_empty[oi][r] = 0u;
+                }
+                ctx.opp_blk_w[oi] = 0.0f;
+                oi++;
+                continue;
+            }
+            uint32_t opp_step[BOARD_SIZE];
+            const bool opp_only_mono = (usable_pieces[k] == mono_bit);
+            if (!opp_only_mono) compute_steppable_corners(k, opp_step);
             int opp_cnr_cnt = 0;
             for (int r = 0; r < BOARD_SIZE; ++r) {
-                uint32_t fr = (~occupied[r]) & ROW_MASK;
-                if (oi == 0) ctx.free_row[r] = fr;
-                uint32_t oc = corners[k][r];
+                uint32_t fr = ctx.free_row[r];
+                uint32_t oc = opp_only_mono ? corners[k][r] : opp_step[r];
                 ctx.opp_cnr[oi][r] = oc;
                 ctx.opp_forb_empty[oi][r] = forbidden[k][r] & fr;
                 opp_cnr_cnt += popcount32(oc);
             }
-            float base_w = (remaining_size[k] <= min_opp_rem + 5) ? 1.80f : 0.80f;
-            ctx.opp_blk_w[oi] = base_w + (opp_cnr_cnt > 0 ? (2.00f / static_cast<float>(opp_cnr_cnt + 1)) : 0.0f);
+            if (opp_cnr_cnt == 0) {
+                ctx.opp_blk_w[oi] = 0.0f;
+            } else {
+                float base_w = (remaining_size[k] <= min_opp_rem + 5) ? 1.80f : 0.80f;
+                ctx.opp_blk_w[oi] = base_w + (2.00f / static_cast<float>(opp_cnr_cnt + 1));
+            }
             oi++;
         }
     }
@@ -662,10 +793,11 @@ struct FastBoard {
     // - Rotates 2 pieces per corner when >3 pieces of max size exist (2x+ speedup, full fallback if none legal)
     // - Distinguishes leading opponent(s) corners vs trailing opponents for smart blocking
     // - Accounts for both new corners and destroyed own corners
-    bool smart_playout(int start_player, FastRng& rng, int max_plies = 200) {
+    bool smart_playout(int start_player, FastRng& rng, int max_plies = 200, uint8_t initial_dead_mask = 0) {
         const auto& tbl = get_table();
+        const uint32_t mono_bit = (1u << tbl.piece_order_by_size[20]);
         int cur = start_player;
-        uint8_t dead_mask = 0;
+        uint8_t dead_mask = initial_dead_mask;
         int plies = 0;
 
         static constexpr int size_beg[5] = { 0, 12, 17, 19, 20 };
@@ -679,6 +811,11 @@ struct FastBoard {
                     dead_mask |= (1u << cur);
                     cur = (cur + 1) & 3;
                     continue;
+                }
+
+                // Absorb 1-cell isolated dead-end corners immediately when monomino is unavailable
+                if (!(umask & mono_bit)) {
+                    absorb_isolated_corners(cur);
                 }
 
                 int c_cells[128];
