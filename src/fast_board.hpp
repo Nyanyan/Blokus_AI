@@ -111,6 +111,7 @@ struct PlacementTable {
     int mino_to_piece[128];
     int piece_size[MAX_PIECES];
     int piece_order_by_size[MAX_PIECES];
+    float piece_awkwardness[MAX_PIECES];
     int num_pieces = 0;
     bool initialized = false;
     std::once_flag init_flag;
@@ -147,9 +148,49 @@ struct PlacementTable {
         }
         num_pieces = static_cast<int>(fam_reps.size());
 
-        for (int i = 0; i < num_pieces; ++i) piece_order_by_size[i] = i;
+        for (int i = 0; i < num_pieces; ++i) {
+            piece_order_by_size[i] = i;
+            piece_awkwardness[i] = 0.0f;
+        }
+        // Compute shape awkwardness (bulky 3x3 pentominoes like X, W, F, T, Z, V, U should be shed earlier)
+        for (size_t mi = 0; mi < all_minos.size(); ++mi) {
+            int pid = mino_to_piece[mi];
+            if (piece_awkwardness[pid] != 0.0f) continue;
+            const Mino& m = all_minos[mi];
+            int min_r = 99, max_r = -1, min_c = 99, max_c = -1;
+            for (int b = 0; b < BOARD_BIT_SIZE; ++b) {
+                if (m.mino[FIL_IDX][b]) {
+                    int r = b / BOARD_WITH_WALL_SIZE;
+                    int c = b % BOARD_WITH_WALL_SIZE;
+                    if (r < min_r) min_r = r;
+                    if (r > max_r) max_r = r;
+                    if (c < min_c) min_c = c;
+                    if (c > max_c) max_c = c;
+                }
+            }
+            int bh = max_r - min_r + 1;
+            int bw = max_c - min_c + 1;
+            int bbox = bh * bw;
+            int sz = piece_size[pid];
+            // Bulkiness = empty bounding-box slack + 3x3 footprint penalty (shed bulky shapes early, save sleek/compact ones)
+            float awk = 0.0f;
+            if (sz == 5) {
+                if (bh == 3 && bw == 3) awk = 1.10f;       // X, W, F, T, Z, V, U
+                else if (bbox == 8) awk = 0.55f;           // N, Y, L5
+                else if (bbox == 6) awk = 0.20f;           // P (compact)
+                else awk = 0.35f;                          // I5 (1x5)
+            } else if (sz == 4) {
+                if (bh == 2 && bw == 2) awk = 0.10f;       // O4 (2x2 compact)
+                else if (bbox == 6) awk = 0.55f;           // T4, Z4, L4
+                else awk = 0.25f;                          // I4
+            }
+            piece_awkwardness[pid] = awk;
+        }
         std::stable_sort(piece_order_by_size, piece_order_by_size + num_pieces,
-            [this](int a, int b) { return piece_size[a] > piece_size[b]; });
+            [this](int a, int b) {
+                if (piece_size[a] != piece_size[b]) return piece_size[a] > piece_size[b];
+                return piece_awkwardness[a] > piece_awkwardness[b];
+            });
 
         std::vector<std::vector<uint64_t>> buckets(NUM_CELLS * MAX_PIECES);
         placements.reserve(31000);
@@ -611,10 +652,9 @@ struct FastBoard {
         const uint32_t* p_forb = forbidden[player_id];
         const uint32_t* p_cnr = corners[player_id];
 
-        float s = static_cast<float>(pl.size) * 5.40f;
+        float s = static_cast<float>(pl.size) * 5.40f + tbl.piece_awkwardness[pl.piece_id] * 0.90f;
         if (pl.size == 5) {
             s += 2.20f;
-            if (pl.h >= 3) s += 0.35f;
         } else if (pl.size == 4) {
             s += 0.60f;
         } else if (pl.size <= 2 && ctx.mc < 9) {
@@ -943,9 +983,9 @@ struct FastBoard {
                     }
                     if (n_avail == 0) continue;
 
-                    // Fast rotating sampling: check 2 pieces per corner across ALL corners when many pieces/corners exist;
+                    // Fast rotating sampling: check 3 pieces per corner across ALL corners when many pieces/corners exist;
                     // automatically fall back to remaining pieces if pass 0 finds no legal placement of this size.
-                    int try_limit = (!solo_alive && n_avail > 2 && n_corners >= 3) ? 2 : n_avail;
+                    int try_limit = (!solo_alive && n_avail > 3 && n_corners >= 4) ? 3 : n_avail;
                     int p_off = (n_avail > 1) ? static_cast<int>(rng.next_u64() % static_cast<uint64_t>(n_avail)) : 0;
 
                     for (int pass = 0; pass < 2; ++pass) {
@@ -985,6 +1025,7 @@ struct FastBoard {
                                     }
                                     float noise = static_cast<float>(rng.next_u64() & 255u) * noise_scale;
                                     float sc = static_cast<float>(psz) * 3.8f
+                                             + tbl.piece_awkwardness[pl.piece_id] * 0.70f
                                              + pl.center_score * center_w
                                              + static_cast<float>(lead_blk) * 2.00f
                                              + static_cast<float>(other_blk) * 1.15f
