@@ -32,6 +32,36 @@ inline int popcount32(uint32_t x) {
 #endif
 }
 
+inline int popcount64(uint64_t x) {
+#ifdef _MSC_VER
+    return static_cast<int>(__popcnt64(x));
+#else
+    return __builtin_popcountll(x);
+#endif
+}
+
+// Build 4-row zero-padded, 4-bit left-shifted row array for branchless 41-bit diamond extraction
+inline void build_padded_rows(const uint32_t src[BOARD_SIZE], uint32_t dst[28]) {
+    dst[0] = dst[1] = dst[2] = dst[3] = 0u;
+    for (int r = 0; r < BOARD_SIZE; ++r) dst[r + 4] = src[r] << 4;
+    dst[24] = dst[25] = dst[26] = dst[27] = 0u;
+}
+
+// Extract the 41-bit Manhattan-distance <= 4 diamond centered at (r, c) into bits 0..40 (bits 41..63 are 0)
+inline uint64_t extract_diamond41(const uint32_t fp[28], int r, int c) {
+    const int rr = r + 4;
+    uint64_t m = static_cast<uint64_t>((fp[rr - 4] >> (c + 4)) & 0x001u);
+    m |= static_cast<uint64_t>((fp[rr - 3] >> (c + 3)) & 0x007u) << 1;
+    m |= static_cast<uint64_t>((fp[rr - 2] >> (c + 2)) & 0x01Fu) << 4;
+    m |= static_cast<uint64_t>((fp[rr - 1] >> (c + 1)) & 0x07Fu) << 9;
+    m |= static_cast<uint64_t>((fp[rr    ] >> (c    )) & 0x1FFu) << 16;
+    m |= static_cast<uint64_t>((fp[rr + 1] >> (c + 1)) & 0x07Fu) << 25;
+    m |= static_cast<uint64_t>((fp[rr + 2] >> (c + 2)) & 0x01Fu) << 32;
+    m |= static_cast<uint64_t>((fp[rr + 3] >> (c + 3)) & 0x007u) << 37;
+    m |= static_cast<uint64_t>((fp[rr + 4] >> (c + 4)) & 0x001u) << 40;
+    return m;
+}
+
 struct FastRng {
     uint64_t state;
     explicit FastRng(uint64_t seed = 0x9e3779b97f4a7c15ULL) : state(seed ? seed : 0x9e3779b97f4a7c15ULL) {}
@@ -76,7 +106,7 @@ struct Placement {
 
 struct PlacementTable {
     std::vector<Placement> placements;
-    std::vector<uint16_t> cell_piece_list;
+    std::vector<uint64_t> cell_piece_packed; // bits 0..40 = 41-bit diamond mask, bits 48..63 = pl_id
     uint32_t cell_piece_offset[NUM_CELLS][MAX_PIECES + 1];
     int mino_to_piece[128];
     int piece_size[MAX_PIECES];
@@ -121,7 +151,7 @@ struct PlacementTable {
         std::stable_sort(piece_order_by_size, piece_order_by_size + num_pieces,
             [this](int a, int b) { return piece_size[a] > piece_size[b]; });
 
-        std::vector<std::vector<uint16_t>> buckets(NUM_CELLS * MAX_PIECES);
+        std::vector<std::vector<uint64_t>> buckets(NUM_CELLS * MAX_PIECES);
         placements.reserve(31000);
 
         for (size_t mi = 0; mi < all_minos.size(); ++mi) {
@@ -204,23 +234,29 @@ struct PlacementTable {
                 uint16_t pl_id = static_cast<uint16_t>(placements.size());
                 placements.push_back(pl);
 
+                uint32_t fp[28];
+                build_padded_rows(full_fil, fp);
+                uint64_t id_hi = static_cast<uint64_t>(pl_id) << 48;
                 for (int k = 0; k < n_cells; ++k) {
-                    int cell = cells_rc[k][0] * BOARD_SIZE + cells_rc[k][1];
-                    buckets[cell * MAX_PIECES + pid].push_back(pl_id);
+                    int cr = cells_rc[k][0];
+                    int cc = cells_rc[k][1];
+                    int cell = cr * BOARD_SIZE + cc;
+                    uint64_t dmask = extract_diamond41(fp, cr, cc);
+                    buckets[cell * MAX_PIECES + pid].push_back(dmask | id_hi);
                 }
             }
         }
 
         size_t total = 0;
         for (const auto& b : buckets) total += b.size();
-        cell_piece_list.reserve(total);
+        cell_piece_packed.reserve(total);
         for (int cell = 0; cell < NUM_CELLS; ++cell) {
             for (int pid = 0; pid < MAX_PIECES; ++pid) {
-                cell_piece_offset[cell][pid] = static_cast<uint32_t>(cell_piece_list.size());
+                cell_piece_offset[cell][pid] = static_cast<uint32_t>(cell_piece_packed.size());
                 const auto& b = buckets[cell * MAX_PIECES + pid];
-                cell_piece_list.insert(cell_piece_list.end(), b.begin(), b.end());
+                cell_piece_packed.insert(cell_piece_packed.end(), b.begin(), b.end());
             }
-            cell_piece_offset[cell][MAX_PIECES] = static_cast<uint32_t>(cell_piece_list.size());
+            cell_piece_offset[cell][MAX_PIECES] = static_cast<uint32_t>(cell_piece_packed.size());
         }
         initialized = true;
     }
@@ -414,6 +450,9 @@ struct FastBoard {
 
         uint32_t* pf = forbidden[p];
         uint32_t* pc = corners[p];
+        uint32_t fp[28];
+        build_padded_rows(pf, fp);
+        const uint64_t* packed_arr = tbl.cell_piece_packed.data();
         bool any_alive = false;
         for (int r = 0; r < BOARD_SIZE; ++r) {
             uint32_t cm = pc[r];
@@ -422,6 +461,7 @@ struct FastBoard {
                 cm &= cm - 1;
                 int cell = r * BOARD_SIZE + c;
                 const uint32_t* offsets = tbl.cell_piece_offset[cell];
+                const uint64_t forb64 = extract_diamond41(fp, r, c);
                 bool cell_ok = false;
                 uint32_t pm = umask;
                 while (pm && !cell_ok) {
@@ -430,15 +470,7 @@ struct FastBoard {
                     uint32_t beg = offsets[pid];
                     uint32_t end = offsets[pid + 1];
                     for (uint32_t idx = beg; idx < end; ++idx) {
-                        const Placement& pl = tbl.placements[tbl.cell_piece_list[idx]];
-                        bool ok = true;
-                        for (int i = 0; i < pl.h; ++i) {
-                            if ((pl.fil[i] & pf[pl.r0 + i]) != 0) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if (ok) {
+                        if ((packed_arr[idx] & forb64) == 0) {
                             cell_ok = true;
                             break;
                         }
@@ -449,6 +481,7 @@ struct FastBoard {
                 } else {
                     pf[r] |= (1u << c);
                     pc[r] &= ~(1u << c);
+                    fp[r + 4] |= (1u << (c + 4));
                 }
             }
         }
@@ -470,10 +503,12 @@ struct FastBoard {
         uint32_t umask = usable_pieces[player_id];
         if (umask == 0) return 0;
 
-        uint32_t visited[BOARD_SIZE] = {};
-        int count = 0;
         const uint32_t* p_corners = corners[player_id];
         const uint32_t* p_forb = forbidden[player_id];
+        uint32_t fp[28];
+        build_padded_rows(p_forb, fp);
+        const uint64_t* packed_arr = tbl.cell_piece_packed.data();
+        int count = 0;
 
         for (int r = 0; r < BOARD_SIZE; ++r) {
             uint32_t cm = p_corners[r];
@@ -482,6 +517,7 @@ struct FastBoard {
                 cm &= cm - 1;
                 int cell = r * BOARD_SIZE + c;
                 const uint32_t* offsets = tbl.cell_piece_offset[cell];
+                const uint64_t forb64 = extract_diamond41(fp, r, c);
 
                 uint32_t pm = umask;
                 while (pm) {
@@ -490,22 +526,14 @@ struct FastBoard {
                     uint32_t beg = offsets[pid];
                     uint32_t end = offsets[pid + 1];
                     for (uint32_t idx = beg; idx < end; ++idx) {
-                        uint16_t pl_id = tbl.cell_piece_list[idx];
-                        const Placement& pl = tbl.placements[pl_id];
-                        bool ok = true;
-                        for (int i = 0; i < pl.h; ++i) {
-                            int rr = pl.r0 + i;
-                            if ((pl.fil[i] & (p_forb[rr] | visited[rr])) != 0) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if (ok) {
-                            if (count < max_out) out_buf[count++] = pl_id;
+                        uint64_t packed = packed_arr[idx];
+                        if ((packed & forb64) == 0) {
+                            if (count < max_out) out_buf[count++] = static_cast<uint16_t>(packed >> 48);
                         }
                     }
                 }
-                visited[r] |= (1u << c);
+                // Mark processed corner in padded forbidden mask: exact 1-instruction deduplication
+                fp[r + 4] |= (1u << (c + 4));
             }
         }
         return count;
@@ -819,19 +847,30 @@ struct FastBoard {
                 }
 
                 int c_cells[128];
+                int c_row[128];
+                int c_col[128];
                 int n_corners = 0;
                 const uint32_t* p_corners = corners[cur];
                 const uint32_t* p_forb = forbidden[cur];
                 uint32_t block_mask[BOARD_SIZE];
+                uint32_t fp[28];
+                fp[0] = fp[1] = fp[2] = fp[3] = 0u;
                 for (int r = 0; r < BOARD_SIZE; ++r) {
                     uint32_t cm = p_corners[r];
                     block_mask[r] = p_forb[r] | cm;
+                    fp[r + 4] = p_forb[r] << 4;
                     while (cm) {
                         int c = ctz32(cm);
                         cm &= cm - 1;
-                        if (n_corners < 128) c_cells[n_corners++] = r * BOARD_SIZE + c;
+                        if (n_corners < 128) {
+                            c_row[n_corners] = r;
+                            c_col[n_corners] = c;
+                            c_cells[n_corners] = r * BOARD_SIZE + c;
+                            n_corners++;
+                        }
                     }
                 }
+                fp[24] = fp[25] = fp[26] = fp[27] = 0u;
                 if (n_corners == 0) {
                     dead_mask |= (1u << cur);
                     cur = (cur + 1) & 3;
@@ -840,8 +879,9 @@ struct FastBoard {
 
                 bool solo_alive = ((dead_mask | (1u << cur)) == 0x0F);
 
-                uint32_t lead_opp_corners[BOARD_SIZE];
-                uint32_t other_opp_corners[BOARD_SIZE];
+                uint64_t c_forb64[128];
+                uint64_t c_lead64[128];
+                uint64_t c_other64[128];
                 if (!solo_alive) {
                     int min_opp_rem = 100;
                     for (int k = 0; k < N_PLAYERS; ++k) {
@@ -850,6 +890,9 @@ struct FastBoard {
                         }
                     }
                     int lead_thresh = min_opp_rem + 4;
+                    uint32_t lp[28], op[28];
+                    lp[0] = lp[1] = lp[2] = lp[3] = 0u;
+                    op[0] = op[1] = op[2] = op[3] = 0u;
                     for (int r = 0; r < BOARD_SIZE; ++r) {
                         uint32_t lm = 0u, om = 0u;
                         for (int k = 0; k < N_PLAYERS; ++k) {
@@ -857,11 +900,23 @@ struct FastBoard {
                             if (remaining_size[k] <= lead_thresh) lm |= corners[k][r];
                             else om |= corners[k][r];
                         }
-                        lead_opp_corners[r] = lm;
-                        other_opp_corners[r] = om & ~lm;
+                        lp[r + 4] = lm << 4;
+                        op[r + 4] = (om & ~lm) << 4;
+                    }
+                    lp[24] = lp[25] = lp[26] = lp[27] = 0u;
+                    op[24] = op[25] = op[26] = op[27] = 0u;
+                    for (int ci = 0; ci < n_corners; ++ci) {
+                        c_forb64[ci] = extract_diamond41(fp, c_row[ci], c_col[ci]);
+                        c_lead64[ci] = extract_diamond41(lp, c_row[ci], c_col[ci]);
+                        c_other64[ci] = extract_diamond41(op, c_row[ci], c_col[ci]);
+                    }
+                } else {
+                    for (int ci = 0; ci < n_corners; ++ci) {
+                        c_forb64[ci] = extract_diamond41(fp, c_row[ci], c_col[ci]);
                     }
                 }
 
+                const uint64_t* packed_arr = tbl.cell_piece_packed.data();
                 int mc = move_count[cur];
                 float center_w = (mc < 6) ? 0.48f : 0.04f;
                 float noise_scale = solo_alive ? (0.20f / 256.0f) : (1.35f / 256.0f);
@@ -902,6 +957,9 @@ struct FastBoard {
                         for (int ci = 0; ci < n_corners; ++ci) {
                             int cell = c_cells[ci];
                             const uint32_t* offsets = tbl.cell_piece_offset[cell];
+                            const uint64_t forb64 = c_forb64[ci];
+                            const uint64_t lead64 = solo_alive ? 0ULL : c_lead64[ci];
+                            const uint64_t other64 = solo_alive ? 0ULL : c_other64[ci];
                             int idx_p = (cur_off + p_start) % n_avail;
                             for (int pi = p_start; pi < p_end; ++pi) {
                                 int pid = avail_p[idx_p];
@@ -909,24 +967,13 @@ struct FastBoard {
                                 uint32_t beg = offsets[pid];
                                 uint32_t end = offsets[pid + 1];
                                 for (uint32_t idx = beg; idx < end; ++idx) {
-                                    uint16_t pl_id = tbl.cell_piece_list[idx];
+                                    uint64_t packed = packed_arr[idx];
+                                    if ((packed & forb64) != 0) continue;
+
+                                    uint16_t pl_id = static_cast<uint16_t>(packed >> 48);
                                     const Placement& pl = tbl.placements[pl_id];
-                                    bool ok = true;
-                                    int lead_blk = 0;
-                                    int other_blk = 0;
-                                    for (int i = 0; i < pl.h; ++i) {
-                                        int rr = pl.r0 + i;
-                                        uint32_t f = pl.fil[i];
-                                        if ((f & p_forb[rr]) != 0) {
-                                            ok = false;
-                                            break;
-                                        }
-                                        if (!solo_alive) {
-                                            lead_blk += popcount32(f & lead_opp_corners[rr]);
-                                            other_blk += popcount32(f & other_opp_corners[rr]);
-                                        }
-                                    }
-                                    if (!ok) continue;
+                                    int lead_blk = solo_alive ? 0 : popcount64(packed & lead64);
+                                    int other_blk = solo_alive ? 0 : popcount64(packed & other64);
 
                                     if (found_size == 0) found_size = psz;
                                     int new_cnr = 0;
