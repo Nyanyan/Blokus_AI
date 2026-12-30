@@ -196,10 +196,12 @@ int ComputeMinoBitPosFromCursor(int mino_index, const Vec2& mousePos, double gri
     return (bit_pos >= 0 && bit_pos < BOARD_BIT_SIZE) ? bit_pos : -1;
 }
 
-// ミノを小さく描画する関数（残りミノ表示用）
-void DrawMinoSmall(int mino_index, const Vec2& pos, double cellSize, const Color& color) {
+// ミノを小さく描画する関数（残りミノ・使用済みミノ表示用）
+void DrawMinoSmall(int mino_index, const Vec2& pos, double cellSize, const Color& color, double alpha = 1.0) {
     const Mino& mino = all_minos[mino_index];
     const MinoBounds& bounds = all_minos_bounds[mino_index];
+    const ColorF fillColor(color, alpha);
+    const ColorF frameColor(0, 0, 0, 0.5 * alpha);
     
     // ミノを描画
     for (int bit_pos = 0; bit_pos < BOARD_BIT_SIZE; ++bit_pos) {
@@ -207,8 +209,8 @@ void DrawMinoSmall(int mino_index, const Vec2& pos, double cellSize, const Color
             int row = bit_pos / BOARD_WITH_WALL_SIZE;
             int col = bit_pos % BOARD_WITH_WALL_SIZE;
             RectF cell(pos.x + (col - bounds.minCol) * cellSize, pos.y + (row - bounds.minRow) * cellSize, cellSize, cellSize);
-            cell.draw(color);
-            cell.drawFrame(1, 0, ColorF(0, 0, 0, 0.5));
+            cell.draw(fillColor);
+            cell.drawFrame(1, 0, frameColor);
         }
     }
 }
@@ -982,53 +984,66 @@ void Main() {
                 smallFont(U"予想最終: --").draw(infoX + 160, infoY + 30, Color(130, 130, 130));
             }
             
-            // 残りミノを描画
+            // ミノをマスの数ごと（左から1,2,3,4,5マス）に縦線で区切って描画（使用済みも薄く表示）
             double minoX = infoX;
             double minoY = infoY + 60;
-            
-            // usableなミノをファミリーごとにカウント
-            std::vector<int> unique_usable_minos;
+
+            std::array<std::vector<int>, 6> minos_by_size;
             for (size_t i = 0; i < board.players[player_id].minos.size(); ++i) {
-                if (board.players[player_id].minos[i].usable) {
-                    // このミノのファミリーの最小インデックスを取得
-                    int min_family_idx = board.players[player_id].minos[i].families[0];
-                    for (int fam_idx : board.players[player_id].minos[i].families) {
-                        if (fam_idx < min_family_idx) {
-                            min_family_idx = fam_idx;
-                        }
+                const auto& m = board.players[player_id].minos[i];
+                if (m.families.empty()) continue;
+                int min_family_idx = m.families[0];
+                for (int fam_idx : m.families) {
+                    if (fam_idx < min_family_idx) {
+                        min_family_idx = fam_idx;
                     }
-                    // 最小インデックスの場合のみ追加（重複を避ける）
-                    if (static_cast<int>(i) == min_family_idx) {
-                        unique_usable_minos.push_back(i);
-                    }
+                }
+                if (static_cast<int>(i) == min_family_idx && m.size >= 1 && m.size <= 5) {
+                    minos_by_size[m.size].push_back(static_cast<int>(i));
                 }
             }
-            
-            // ミノを描画（11個で改行、クリック可能）
-            for (size_t idx = 0; idx < unique_usable_minos.size(); ++idx) {
-                int mino_idx = unique_usable_minos[idx];
-                double x = minoX + (idx % 11) * 40;
-                double y = minoY + (idx / 11) * 40;
-                
-                // クリック可能な領域
-                RectF minoArea(x - 2, y - 2, 38, 38);
-                bool is_hovered = minoArea.mouseOver();
-                bool is_current_player = (player_id == current_player && !is_ai[current_player] && !ai_thinking && !game_over);
-                
-                // ホバー時の背景
-                if (is_current_player && is_hovered) {
-                    minoArea.draw(ColorF(0.9, 0.9, 0.9, 0.5));
+
+            const double slotW = 40.0;
+            const double slotH = 38.0;
+            const double divPad = 14.0;
+            double groupX = minoX;
+            bool is_current_player = (player_id == current_player && !is_ai[current_player] && !ai_thinking && !game_over);
+            int global_idx = 0;
+
+            for (int sz = 1; sz <= 5; ++sz) {
+                if (sz > 1) {
+                    const double divX = groupX - divPad * 0.5;
+                    Line(divX, minoY - 2, divX, minoY + slotH * 2.0 - 4).draw(1.5, Color(195, 195, 200));
                 }
-                
-                DrawMinoSmall(mino_idx, Vec2(x, y), 7, PlayerColors[player_id]);
-                
-                // クリックで選択（現在のプレイヤーのみ）
-                if (is_current_player && !show_io_panel && open_color_picker_player < 0 && minoArea.leftClicked()) {
-                    selected_mino_index = mino_idx;
-                    selected_unique_mino_idx = static_cast<int>(idx);
-                    rotation = 0;
-                    clicked_ui_this_frame = true;
+
+                const auto& grp = minos_by_size[sz];
+                const int cols = std::max(1, static_cast<int>((grp.size() + 1) / 2));
+
+                for (size_t k = 0; k < grp.size(); ++k) {
+                    const int mino_idx = grp[k];
+                    const bool is_usable = board.players[player_id].minos[mino_idx].usable;
+                    const double x = groupX + static_cast<double>(k % cols) * slotW;
+                    const double y = minoY + static_cast<double>(k / cols) * slotH;
+
+                    RectF minoArea(x - 2, y - 2, 38, 38);
+                    bool is_hovered = minoArea.mouseOver();
+
+                    if (is_usable && is_current_player && is_hovered) {
+                        minoArea.draw(ColorF(0.9, 0.9, 0.9, 0.5));
+                    }
+
+                    DrawMinoSmall(mino_idx, Vec2(x, y), 7, PlayerColors[player_id], is_usable ? 1.0 : 0.18);
+
+                    if (is_usable && is_current_player && !show_io_panel && open_color_picker_player < 0 && minoArea.leftClicked()) {
+                        selected_mino_index = mino_idx;
+                        selected_unique_mino_idx = global_idx;
+                        rotation = 0;
+                        clicked_ui_this_frame = true;
+                    }
+                    global_idx++;
                 }
+
+                groupX += static_cast<double>(cols) * slotW + divPad;
             }
             
             infoY += 140;
