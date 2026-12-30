@@ -548,6 +548,9 @@ void Main() {
     size_t legal_check_hist_size = 0;
     bool human_has_legal_move = true;
 
+    // 評価値グラフの縦線ドラッグ状態
+    bool dragging_graph_cursor = false;
+
     while (System::Update()) {
         // ゲーム終了チェック
         if (consecutive_passes >= N_PLAYERS && !game_over) {
@@ -612,7 +615,7 @@ void Main() {
             }
         }
 
-        const bool viewing_past = (history_idx + 1 < history.size());
+        const bool viewing_past = (history_idx + 1 < history.size()) || dragging_graph_cursor;
 
         // 人間手番時はバックグラウンドで局面評価を1回実行（グラフ・予想最終スコア更新用）
         if (!game_over && !viewing_past && !is_ai[current_player] && !ai_thinking.load() && !ai_move_ready.load()) {
@@ -1241,28 +1244,65 @@ void Main() {
                 tinyFont(U"{}"_fmt(yv)).draw(Arg::rightCenter(plotX - 5, py), Color(90, 90, 90));
             }
 
+            int histMaxPly = history.empty() ? 0 : history.back().ply_count;
+            int maxPly = std::max(10, histMaxPly);
+            int minPly = 0;
+            if (!pts.empty()) {
+                maxPly = std::max(maxPly, pts.back().ply);
+                minPly = std::min(minPly, pts.front().ply);
+            }
+
+            // グラフ縦線のマウスドラッグ操作で盤面履歴を移動
+            const RectF plotRect(plotX, plotY, plotW, plotH);
+            const double curXrInit = static_cast<double>(std::clamp(ply_count, minPly, maxPly) - minPly) / static_cast<double>(std::max(1, maxPly - minPly));
+            const double curPxInit = plotX + curXrInit * plotW;
+            const RectF cursorHitRect(curPxInit - 10.0, plotY - 8.0, 20.0, plotH + 16.0);
+            const bool can_scrub = (!show_io_panel && open_color_picker_player < 0 && history.size() > 1);
+            if (can_scrub) {
+                if (!dragging_graph_cursor && (cursorHitRect.mouseOver() || plotRect.mouseOver())) {
+                    Cursor::RequestStyle(CursorStyle::ResizeLeftRight);
+                    if (MouseL.down()) {
+                        dragging_graph_cursor = true;
+                        clicked_ui_this_frame = true;
+                    }
+                }
+                if (dragging_graph_cursor) {
+                    Cursor::RequestStyle(CursorStyle::ResizeLeftRight);
+                    if (!MouseL.pressed()) {
+                        dragging_graph_cursor = false;
+                    } else {
+                        double dragRatio = Math::Clamp((Cursor::PosF().x - plotX) / plotW, 0.0, 1.0);
+                        int targetPly = static_cast<int>(Math::Round(minPly + dragRatio * (maxPly - minPly)));
+                        size_t bestIdx = history_idx;
+                        int bestDist = 1 << 30;
+                        for (size_t hi = 0; hi < history.size(); ++hi) {
+                            int d = std::abs(history[hi].ply_count - targetPly);
+                            if (d < bestDist) {
+                                bestDist = d;
+                                bestIdx = hi;
+                            }
+                        }
+                        if (bestIdx != history_idx) {
+                            jump_to_history(bestIdx);
+                        }
+                    }
+                }
+            } else {
+                dragging_graph_cursor = false;
+            }
+
+            // X軸目盛
+            int xStep = (maxPly <= 20) ? 5 : 10;
+            for (int xv = xStep; xv <= maxPly; xv += xStep) {
+                double xr = static_cast<double>(xv - minPly) / static_cast<double>(std::max(1, maxPly - minPly));
+                double px = plotX + xr * plotW;
+                Line(px, plotY, px, plotY + plotH).draw(1.0, Color(235, 235, 240));
+                tinyFont(U"{}手"_fmt(xv)).draw(Arg::topCenter(px, plotY + plotH + 2), Color(90, 90, 90));
+            }
+
             if (pts.empty()) {
                 smallFont(U"評価値を計算中...").drawAt(plotX + plotW / 2.0, plotY + plotH / 2.0, Color(150, 150, 150));
             } else {
-                int maxPly = std::max(10, pts.back().ply);
-                int minPly = std::min(0, pts.front().ply);
-
-                // X軸目盛
-                int xStep = (maxPly <= 20) ? 5 : 10;
-                for (int xv = xStep; xv <= maxPly; xv += xStep) {
-                    double xr = static_cast<double>(xv - minPly) / static_cast<double>(std::max(1, maxPly - minPly));
-                    double px = plotX + xr * plotW;
-                    Line(px, plotY, px, plotY + plotH).draw(1.0, Color(235, 235, 240));
-                    tinyFont(U"{}手"_fmt(xv)).draw(Arg::topCenter(px, plotY + plotH + 2), Color(90, 90, 90));
-                }
-
-                // 過去局面閲覧時は現在の手数位置に縦カーソル線を表示
-                if (viewing_past && ply_count >= minPly && ply_count <= maxPly) {
-                    double curXr = static_cast<double>(ply_count - minPly) / static_cast<double>(std::max(1, maxPly - minPly));
-                    double curPx = plotX + curXr * plotW;
-                    Line(curPx, plotY, curPx, plotY + plotH).draw(2.0, Color(60, 60, 80, 180));
-                }
-
                 // 各プレイヤーの折れ線を描画
                 for (int p = 0; p < N_PLAYERS; ++p) {
                     for (size_t i = 0; i < pts.size(); ++i) {
@@ -1278,6 +1318,16 @@ void Main() {
                         Circle(curPos, 3.0).draw(PlayerColors[p]);
                     }
                 }
+            }
+
+            // 現在の手数位置にドラッグ可能な縦線＋つまみを常時描画
+            {
+                double drawCurXr = static_cast<double>(std::clamp(ply_count, minPly, maxPly) - minPly) / static_cast<double>(std::max(1, maxPly - minPly));
+                double drawCurPx = plotX + drawCurXr * plotW;
+                const bool highlightLine = dragging_graph_cursor || (can_scrub && cursorHitRect.mouseOver());
+                const Color lineColor = highlightLine ? Color(35, 110, 220, 230) : Color(60, 65, 85, 190);
+                Line(drawCurPx, plotY, drawCurPx, plotY + plotH).draw(highlightLine ? 2.8 : 2.0, lineColor);
+                Triangle(Vec2(drawCurPx - 6.0, plotY - 7.0), Vec2(drawCurPx + 6.0, plotY - 7.0), Vec2(drawCurPx, plotY + 1.0)).draw(lineColor);
             }
         }
 
