@@ -96,6 +96,49 @@ void DrawMinoOutlineOnGrid(const Mino& mino, int pos, double gridX, double gridY
     drawPass(2.0, Color(255, 255, 255));
 }
 
+// 指定プレイヤーに合法手が1つ以上存在するかを早期終了で判定する関数
+bool HasAnyLegalMove(Board& board, int player_id) {
+    const Player& player = board.players[player_id];
+    const bool is_first = player.is_first_move;
+
+    if (is_first) {
+        for (size_t mino_index = 0; mino_index < player.minos.size(); ++mino_index) {
+            const Mino& mino = player.minos[mino_index];
+            if (!mino.usable) continue;
+            for (int pos = 0; pos < BOARD_BIT_SIZE; ++pos) {
+                if (board.puttable_first(mino, pos, player_id)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    std::vector<int> player_bits;
+    player_bits.reserve(100);
+    const std::bitset<BOARD_BIT_SIZE>& player_cells = board.cells[player_id];
+    for (int bit_pos = 0; bit_pos < BOARD_BIT_SIZE; ++bit_pos) {
+        if (player_cells[bit_pos]) {
+            player_bits.push_back(bit_pos);
+        }
+    }
+
+    for (size_t mino_index = 0; mino_index < player.minos.size(); ++mino_index) {
+        const Mino& mino = player.minos[mino_index];
+        if (!mino.usable) continue;
+        const std::vector<int>& corner_bits = all_minos_corner_bits[mino_index];
+        for (int player_bit : player_bits) {
+            for (int cb : corner_bits) {
+                int pos = player_bit - cb;
+                if (pos >= 0 && board.puttable(mino, pos, player_id)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 // すべてのミノの範囲・重心情報を事前計算する関数
 void init_minos_bounds() {
     all_minos_bounds.resize(all_minos.size());
@@ -498,6 +541,13 @@ void Main() {
     TextAreaEditState textAreaState;
     bool show_io_panel = false;
 
+    // 人間手番の合法手有無キャッシュ
+    int legal_check_ply = -1;
+    int legal_check_player = -1;
+    size_t legal_check_hist_idx = static_cast<size_t>(-1);
+    size_t legal_check_hist_size = 0;
+    bool human_has_legal_move = true;
+
     while (System::Update()) {
         // ゲーム終了チェック
         if (consecutive_passes >= N_PLAYERS && !game_over) {
@@ -692,7 +742,38 @@ void Main() {
         
         // パスボタン（プレイヤー表示の右側）
         if (!game_over && !is_ai[current_player] && !ai_thinking.load()) {
-            if (SimpleGUI::Button(U"パス", Vec2(400, 45), 100)) {
+            if (legal_check_ply != ply_count || legal_check_player != current_player ||
+                legal_check_hist_idx != history_idx || legal_check_hist_size != history.size()) {
+                human_has_legal_move = HasAnyLegalMove(board, current_player);
+                legal_check_ply = ply_count;
+                legal_check_player = current_player;
+                legal_check_hist_idx = history_idx;
+                legal_check_hist_size = history.size();
+            }
+
+            bool pass_clicked = false;
+            if (!human_has_legal_move) {
+                const RectF passRect = SimpleGUI::ButtonRegion(U"パス", Vec2(400, 45), 100);
+                const RoundRect passRound(passRect, 4.8);
+                const double pulse = 0.5 + 0.5 * Math::Sin(Scene::Time() * 6.0);
+                const bool hovered = passRect.mouseOver() && !show_io_panel && open_color_picker_player < 0;
+                passRound.stretched(3.0 + pulse * 2.5).drawFrame(2.5, 0.0, ColorF(1.0, 0.45, 0.0, 0.45 + 0.45 * pulse));
+                passRound.draw(hovered ? Color(255, 165, 20) : Color(245, 130, 0));
+                passRound.drawFrame(2.0, 0.0, Color(190, 70, 0));
+                smallFont(U"パス").drawAt(passRect.center(), Color(255, 255, 255));
+                if (hovered) {
+                    Cursor::RequestStyle(CursorStyle::Hand);
+                }
+                if (hovered && passRect.leftClicked()) {
+                    pass_clicked = true;
+                }
+            } else {
+                if (SimpleGUI::Button(U"パス", Vec2(400, 45), 100)) {
+                    pass_clicked = true;
+                }
+            }
+
+            if (pass_clicked) {
                 clicked_ui_this_frame = true;
                 stop_bg_eval();
                 bg_eval_started_ply = -1;
@@ -1060,6 +1141,7 @@ void Main() {
                     history.clear();
                     history.push_back({ board, current_player, consecutive_passes, game_over, ply_count, 0 });
                     history_idx = 0;
+                    legal_check_ply = -1;
                     ai_thinking.store(false);
                     ai_move_ready.store(false);
                     selected_mino_index = -1;
